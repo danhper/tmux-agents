@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 	"time"
 
@@ -249,12 +250,12 @@ func (m *Model) renderGitBody(width int) []string {
 	return lines
 }
 
-func centerMuted(msg string, width int, col any) string {
-	_ = col
-	w := displayWidth(msg)
+func centerMuted(msg string, width int, col color.Color) string {
+	text := truncateWidth(msg, width)
+	w := displayWidth(text)
 	pad := (width - w) / 2
 	if pad < 0 {
 		pad = 0
 	}
-	return strings.Repeat(" ", pad) + msg
+	return strings.Repeat(" ", pad) + lipgloss.NewStyle().Foreground(col).Render(text)
 }

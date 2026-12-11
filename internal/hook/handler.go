@@ -77,15 +77,6 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 		return nil
 	}
 
-	targetPanes := resolveTargetPanes(ctx, env, ad.Agent(), ev.SessionID)
-	if len(targetPanes) == 0 {
-		writeAgyOK()
-		if ev.Response != "" {
-			_, _ = io.WriteString(env.Stdout, ev.Response+"\n")
-		}
-		return nil
-	}
-
 	if env.Store == nil {
 		var err error
 		env.Store, err = state.Open(state.DefaultDir(env.Getenv))
@@ -93,6 +84,15 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 			writeAgyOK()
 			return err
 		}
+	}
+
+	targetPanes := resolveTargetPanes(ctx, env, ad.Agent(), ev.SessionID)
+	if len(targetPanes) == 0 {
+		writeAgyOK()
+		if ev.Response != "" {
+			_, _ = io.WriteString(env.Stdout, ev.Response+"\n")
+		}
+		return nil
 	}
 
 	notifyCfg := loadNotifyConfig(ctx, env)
@@ -128,7 +128,7 @@ func resolveTargetPanes(ctx context.Context, env Env, agent state.AgentType, ses
 	// Codex daemon hooks may inherit the daemon's TMUX_PANE (or none).
 	// Route by session_id match against stored state & pane titles with live Codex process trees.
 	if agent == state.AgentCodex && sessionID != "" && env.Tmux != nil && env.Store != nil {
-		if routed := routeCodexHookPanes(ctx, env, sessionID, envPane); len(routed) > 0 {
+		if routed, handled := routeCodexHookPanes(ctx, env, sessionID, envPane); handled {
 			return routed
 		}
 	}
@@ -139,10 +139,10 @@ func resolveTargetPanes(ctx context.Context, env Env, agent state.AgentType, ses
 	return []string{envPane}
 }
 
-func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string) []string {
+func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string) ([]string, bool) {
 	panes, err := env.Tmux.ListPanes(ctx)
 	if err != nil || len(panes) == 0 {
-		return nil
+		return nil, false
 	}
 	snap, _ := proc.TakeSnapshot(ctx)
 	stored, _ := env.Store.ReadAllPanes()
@@ -171,18 +171,19 @@ func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string
 		}
 	}
 	if len(matched) > 0 {
-		return matched
+		return matched, true
 	}
 
 	// Only fall back to inherited $TMUX_PANE if our hook PID is an actual descendant of that pane.
 	if envPane != "" && snap != nil {
 		for _, p := range panes {
 			if p.PaneID == envPane && snap.IsDescendant(p.PanePID, env.PID) {
-				return []string{envPane}
+				return []string{envPane}, true
 			}
 		}
+		return nil, true
 	}
-	return nil
+	return nil, false
 }
 
 func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEvent, claudeCfgDir string, notifyCfg notify.Config) {

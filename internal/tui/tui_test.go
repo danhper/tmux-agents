@@ -191,6 +191,57 @@ func TestGitTabShowsLoadingBeforeFirstFetch(t *testing.T) {
 	if !strings.Contains(after, "Not a git repository") {
 		t.Fatalf("expected 'Not a git repository' once fetched, got:\n%s", after)
 	}
+
+	// Switching from a cached repo pane to an uncached pane must show loading, NOT stale git status.
+	m2 := makeTestModel(32, 16, []RepoGroup{
+		{
+			Key:  "/work/a",
+			Name: "a",
+			Panes: []PaneItem{
+				{PaneID: "%1", Cwd: "/work/a", RepoName: "a", State: state.PaneState{Agent: state.AgentClaude, Status: state.StatusIdle}},
+				{PaneID: "%2", Cwd: "/work/b", RepoName: "b", State: state.PaneState{Agent: state.AgentClaude, Status: state.StatusIdle}},
+			},
+		},
+	})
+	m2.Git = gitinfo.NewPoller()
+	m2.gitByDir = map[string]gitinfo.Status{"/work/a": {IsRepo: true, Branch: "branch-a"}}
+	m2.GitStatus = m2.gitByDir["/work/a"]
+	m2.SelectedIdx = 1
+	m2.setActiveTab(TabGit)
+	switched := ansi.Strip(m2.RenderString())
+	if !strings.Contains(switched, "Loading git status…") || strings.Contains(switched, "branch-a") {
+		t.Fatalf("expected loading state for uncached pane %%2 (no stale branch-a), got:\n%s", switched)
+	}
+}
+
+func TestNarrowBottomPanelClampsLinesWithinBorder(t *testing.T) {
+	m := makeTestModel(20, 14, []RepoGroup{
+		{
+			Key:  "/work/repo",
+			Name: "repo",
+			Panes: []PaneItem{
+				{
+					PaneID:   "%1",
+					Cwd:      "/work/repo",
+					RepoName: "repo",
+					State:    state.PaneState{Agent: state.AgentAgy, Status: state.StatusIdle},
+				},
+			},
+		},
+	})
+	m.setActiveTab(TabGit)
+	m.GitStatus = gitinfo.Status{
+		IsRepo: true,
+		Branch: "very-long-feature-branch-name",
+		Ahead:  12,
+		Behind: 3,
+		PR:     &gitinfo.PRInfo{Number: 1234, URL: "https://example.com/pr/1234"},
+	}
+	for i, line := range strings.Split(ansi.Strip(m.RenderString()), "\n") {
+		if w := displayWidth(line); w > 20 {
+			t.Fatalf("line %d overflowed width 20 (got %d): %q", i, w, line)
+		}
+	}
 }
 
 func TestSelectionFollowsActiveTmuxPaneUnlessSidebarFocused(t *testing.T) {

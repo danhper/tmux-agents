@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/danhper/tmux-agents/internal/hook"
 	"github.com/danhper/tmux-agents/internal/state"
@@ -68,11 +69,7 @@ func (m *Model) renderFilterBar(width int) (string, []filterHit) {
 		x += w
 	}
 
-	line := b.String()
-	if pad := width - x; pad > 0 {
-		line += strings.Repeat(" ", pad)
-	}
-	return line, hits
+	return padRight(b.String(), width), hits
 }
 
 func (m *Model) renderRepoHeader(width int) (string, int, int) {
@@ -394,7 +391,14 @@ func padRowLine(bg lipgloss.Style, indent, styledContent string, totalWidth int)
 }
 
 func padRight(styled string, totalWidth int) string {
+	if totalWidth <= 0 {
+		return ""
+	}
 	w := lipgloss.Width(styled)
+	if w > totalWidth {
+		styled = ansi.Truncate(styled, totalWidth, "…")
+		w = lipgloss.Width(styled)
+	}
 	if pad := totalWidth - w; pad > 0 {
 		return styled + strings.Repeat(" ", pad)
 	}

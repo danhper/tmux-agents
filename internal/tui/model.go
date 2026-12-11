@@ -1217,13 +1217,13 @@ func (m *Model) currentGitStatus() (gitinfo.Status, bool) {
 	if !ok {
 		return gitinfo.Status{}, false
 	}
+	if m.Git == nil {
+		return m.GitStatus, true
+	}
 	if p.Cwd != "" && m.gitByDir != nil {
 		if st, loaded := m.gitByDir[p.Cwd]; loaded {
 			return st, true
 		}
-	}
-	if m.GitStatus.IsRepo || m.Git == nil {
-		return m.GitStatus, true
 	}
 	return gitinfo.Status{}, false
 }
