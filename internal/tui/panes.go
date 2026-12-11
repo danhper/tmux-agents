@@ -359,13 +359,19 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 	// Prompt or compact response preview
 	switch {
 	case p.State.PromptSource == "response" && p.State.Prompt != "":
-		wrapped := wrapText(p.State.Prompt, bodyW-2, 2)
+		pal := mdPalette{
+			base: bg.Foreground(m.Theme.ResponseText),
+			bold: m.Theme.TextMuted,
+			code: m.Theme.Branch,
+			link: m.Theme.PRLink,
+		}
+		wrapped := wrapMarkdown(p.State.Prompt, bodyW-2, 2, pal)
 		for i, wl := range wrapped {
 			if i == 0 {
-				styled := bg.Foreground(m.Theme.ResponseArrow).Render("▷ ") + bg.Foreground(m.Theme.ResponseText).Render(wl)
+				styled := bg.Foreground(m.Theme.ResponseArrow).Render("▷ ") + wl
 				lines = append(lines, padRowLine(bg, indent, styled, width))
 			} else {
-				styled := bg.Foreground(m.Theme.ResponseText).Render("  " + wl)
+				styled := bg.Render("  ") + wl
 				lines = append(lines, padRowLine(bg, indent, styled, width))
 			}
 		}

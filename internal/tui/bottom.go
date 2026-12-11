@@ -111,8 +111,14 @@ func (m *Model) renderActivityBody(width int) []string {
 	// Full latest response section if present.
 	if resp := strings.TrimSpace(pane.State.LatestResponse); resp != "" {
 		lines = append(lines, lipgloss.NewStyle().Foreground(m.Theme.SectionTitle).Bold(true).Render("Latest response"))
-		for _, wl := range wrapText(resp, width-1, 8) {
-			lines = append(lines, " "+lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(wl))
+		pal := mdPalette{
+			base: lipgloss.NewStyle().Foreground(m.Theme.TextMuted),
+			bold: m.Theme.TextActive,
+			code: m.Theme.Branch,
+			link: m.Theme.PRLink,
+		}
+		for _, wl := range wrapMarkdown(resp, width-1, 8, pal) {
+			lines = append(lines, " "+wl)
 		}
 		lines = append(lines, "")
 	}

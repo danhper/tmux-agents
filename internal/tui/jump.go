@@ -646,14 +646,19 @@ func (m *JumpModel) renderJumpPreview(width, maxLines int) []string {
 			if text == "" {
 				text = sel.Prompt
 			}
-			wrapped := wrapText(text, max(bodyW-2, 4), rem)
+			pal := mdPalette{
+				base: lipgloss.NewStyle().Foreground(m.Theme.TextMuted),
+				bold: m.Theme.TextActive,
+				code: m.Theme.Branch,
+				link: m.Theme.PRLink,
+			}
+			wrapped := wrapMarkdown(text, max(bodyW-2, 4), rem, pal)
 			for i, wl := range wrapped {
 				if i == 0 {
-					styled := lipgloss.NewStyle().Foreground(m.Theme.ResponseArrow).Render("▷ ") +
-						lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(wl)
+					styled := lipgloss.NewStyle().Foreground(m.Theme.ResponseArrow).Render("▷ ") + wl
 					out = append(out, padRight(" "+styled, width))
 				} else {
-					out = append(out, padRight("   "+lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(wl), width))
+					out = append(out, padRight("   "+wl, width))
 				}
 			}
 		} else if sel.Prompt != "" {
