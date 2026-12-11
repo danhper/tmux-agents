@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"slices"
@@ -505,6 +506,19 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "r":
 		m.openRepoPopup()
+		return m, nil
+
+	case "/":
+		if m.Tmux != nil {
+			go func() {
+				ctx := context.Background()
+				bin := m.Tmux.GetGlobalOption(ctx, tmux.OptSidebarBin)
+				if bin == "" {
+					bin = "tmux-agents"
+				}
+				_, _ = m.Tmux.Runner.Run(ctx, "display-popup", "-E", "-w", "70%", "-h", "55%", "-b", "rounded", "-S", "fg=colour240", fmt.Sprintf("%q jump", bin))
+			}()
+		}
 		return m, nil
 
 	case "j", "down", "ctrl+n":

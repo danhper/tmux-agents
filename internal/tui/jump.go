@@ -1,0 +1,691 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"unicode"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"github.com/danhper/tmux-agents/internal/codexdaemon"
+	"github.com/danhper/tmux-agents/internal/gitinfo"
+	"github.com/danhper/tmux-agents/internal/proc"
+	"github.com/danhper/tmux-agents/internal/sessions"
+	"github.com/danhper/tmux-agents/internal/state"
+	"github.com/danhper/tmux-agents/internal/theme"
+	"github.com/danhper/tmux-agents/internal/tmux"
+)
+
+// JumpItem represents a single tmux pane candidate in the go-to-anything picker.
+type JumpItem struct {
+	PaneID      string
+	SessionName string
+	WindowID    string
+	WindowName  string
+	Active      bool
+	Command     string
+	Cwd         string
+	RepoName    string
+	Branch      string
+
+	IsAgent   bool
+	Agent     state.AgentType
+	Status    state.PaneStatus
+	Attention bool
+	Title     string
+	Prompt    string
+}
+
+type scoredJumpItem struct {
+	item  JumpItem
+	score int
+}
+
+// LoadJumpItems collects all live non-sidebar tmux panes, enriching agent panes with
+// persisted hook state, session titles, and repo/branch info. Agents are ordered first.
+func LoadJumpItems(ctx context.Context, tc *tmux.Client, store *state.Store, sc *sessions.Scanner, codexThreads map[string]codexdaemon.Thread) ([]JumpItem, error) {
+	if tc == nil {
+		return nil, nil
+	}
+	livePanes, err := tc.ListPanes(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var stored map[string]*state.PaneState
+	if store != nil {
+		stored, _ = store.ReadAllPanes()
+	}
+
+	// Run process snapshot and session title scan concurrently for snappy popup startup.
+	var (
+		snap   *proc.Snapshot
+		titles map[string]string
+		wg     sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		snap, _ = proc.TakeSnapshot(ctx)
+	}()
+	if sc != nil {
+		var extraClaude []string
+		for _, ps := range stored {
+			if ps.ClaudeConfigDir != "" {
+				extraClaude = append(extraClaude, ps.ClaudeConfigDir)
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			titles = sc.Scan(sessions.Options{ExtraClaudeDirs: extraClaude})
+		}()
+	}
+	wg.Wait()
+
+	anyAttached := false
+	for _, lp := range livePanes {
+		if lp.SessionAttached {
+			anyAttached = true
+			break
+		}
+	}
+
+	// Collect candidate panes & unique working directories to probe git in parallel.
+	type rawEntry struct {
+		lp       tmux.LivePane
+		ps       *state.PaneState
+		detected state.AgentType
+		cwd      string
+	}
+	var entries []rawEntry
+	uniqueDirs := map[string]struct{}{}
+
+	for _, lp := range livePanes {
+		if lp.IsSidebar() || lp.Dead {
+			continue
+		}
+		if snap != nil && snap.HasClaudeRemoteControl(lp.PanePID) {
+			continue
+		}
+		ps := stored[lp.PaneID]
+		detected := state.AgentUnknown
+		if snap != nil {
+			detected = snap.DetectAgent(lp.PanePID)
+		}
+		cwd := lp.CurrentPath
+		if ps != nil {
+			if resolved := state.ResolveWorkspaceCwd(lp.CurrentPath, ps.Cwd, ps.WorkspacePaths); resolved != "" {
+				cwd = resolved
+			}
+		}
+		if cwd != "" {
+			uniqueDirs[cwd] = struct{}{}
+		}
+		entries = append(entries, rawEntry{lp: lp, ps: ps, detected: detected, cwd: cwd})
+	}
+
+	// Probe git repo/branch concurrently for all unique directories.
+	repoByDir := make(map[string]gitinfo.RepoIdentity, len(uniqueDirs))
+	var repoMu sync.Mutex
+	var repoWG sync.WaitGroup
+	for dir := range uniqueDirs {
+		repoWG.Add(1)
+		go func(d string) {
+			defer repoWG.Done()
+			id := gitinfo.ProbeRepo(ctx, d)
+			repoMu.Lock()
+			repoByDir[d] = id
+			repoMu.Unlock()
+		}(dir)
+	}
+	repoWG.Wait()
+
+	items := make([]JumpItem, 0, len(entries))
+	for _, e := range entries {
+		lp := e.lp
+		ps := e.ps
+		agent := e.detected
+		if ps != nil && ps.Agent != state.AgentUnknown {
+			agent = ps.Agent
+		}
+		isAgent := agent != state.AgentUnknown
+
+		repoID := repoByDir[e.cwd]
+		repoName := repoID.GroupName
+		if repoName == "" && e.cwd != "" {
+			repoName = filepath.Base(e.cwd)
+		}
+		branch := repoID.Branch
+		if ps != nil && ps.Worktree != nil && ps.Worktree.Branch != "" {
+			branch = ps.Worktree.Branch
+		}
+
+		active := lp.WindowActive && lp.PaneActive
+		if anyAttached && !lp.SessionAttached {
+			active = false
+		}
+
+		item := JumpItem{
+			PaneID:      lp.PaneID,
+			SessionName: lp.SessionName,
+			WindowID:    lp.WindowID,
+			WindowName:  lp.WindowName,
+			Active:      active,
+			Command:     lp.CurrentCommand,
+			Cwd:         e.cwd,
+			RepoName:    repoName,
+			Branch:      branch,
+			IsAgent:     isAgent,
+			Agent:       agent,
+		}
+
+		if isAgent {
+			item.Status = state.StatusIdle
+			if ps != nil {
+				if ps.Status != state.StatusUnknown {
+					item.Status = ps.Status
+				}
+				item.Attention = ps.Attention
+				item.Prompt = ps.Prompt
+				if ps.SessionID != "" {
+					if th, ok := codexThreads[ps.SessionID]; ok && th.Name != "" {
+						item.Title = th.Name
+					} else if t := titles[ps.SessionID]; t != "" {
+						item.Title = t
+					}
+				}
+			}
+			if item.Title == "" {
+				item.Title = agent.Label()
+			}
+		} else {
+			item.Title = nonAgentTitle(lp)
+		}
+
+		items = append(items, item)
+	}
+
+	SortJumpItems(items)
+	return items, nil
+}
+
+func nonAgentTitle(lp tmux.LivePane) string {
+	title := strings.TrimSpace(lp.Title)
+	win := strings.TrimSpace(lp.WindowName)
+	cmd := strings.TrimSpace(lp.CurrentCommand)
+	if win != "" && cmd != "" && win != cmd {
+		return win + " (" + cmd + ")"
+	}
+	if win != "" {
+		return win
+	}
+	if cmd != "" {
+		return cmd
+	}
+	if title != "" {
+		return title
+	}
+	return lp.PaneID
+}
+
+// SortJumpItems orders items with agents first (by status priority, repo, title),
+// followed by non-agent panes (by session, window, pane).
+func SortJumpItems(items []JumpItem) {
+	slices.SortStableFunc(items, func(a, b JumpItem) int {
+		if a.IsAgent != b.IsAgent {
+			if a.IsAgent {
+				return -1
+			}
+			return 1
+		}
+		if a.IsAgent {
+			pa := a.Status.Priority(a.Attention)
+			pb := b.Status.Priority(b.Attention)
+			if pa != pb {
+				return pb - pa
+			}
+			if c := strings.Compare(strings.ToLower(a.RepoName), strings.ToLower(b.RepoName)); c != 0 {
+				return c
+			}
+			return strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
+		}
+		if c := strings.Compare(strings.ToLower(a.SessionName), strings.ToLower(b.SessionName)); c != 0 {
+			return c
+		}
+		if c := strings.Compare(strings.ToLower(a.RepoName), strings.ToLower(b.RepoName)); c != 0 {
+			return c
+		}
+		return strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
+	})
+}
+
+// FilterJumpItems applies multi-token fuzzy matching over items, ranking agents ahead of
+// equally matching non-agent panes.
+func FilterJumpItems(items []JumpItem, query string) []JumpItem {
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(tokens) == 0 {
+		out := make([]JumpItem, len(items))
+		copy(out, items)
+		return out
+	}
+
+	var scored []scoredJumpItem
+	for _, it := range items {
+		total := 0
+		matchedAll := true
+		for _, tok := range tokens {
+			best := bestFieldScore(it, tok)
+			if best < 0 {
+				matchedAll = false
+				break
+			}
+			total += best
+		}
+		if !matchedAll {
+			continue
+		}
+		if it.IsAgent {
+			total += 50
+		}
+		scored = append(scored, scoredJumpItem{item: it, score: total})
+	}
+
+	slices.SortStableFunc(scored, func(a, b scoredJumpItem) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		if a.item.IsAgent != b.item.IsAgent {
+			if a.item.IsAgent {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+
+	out := make([]JumpItem, len(scored))
+	for i, s := range scored {
+		out[i] = s.item
+	}
+	return out
+}
+
+func bestFieldScore(it JumpItem, token string) int {
+	fields := []struct {
+		text   string
+		weight int
+	}{
+		{it.Title, 40},
+		{it.RepoName, 35},
+		{string(it.Agent), 30},
+		{it.Branch, 25},
+		{it.WindowName, 20},
+		{it.Command, 20},
+		{it.SessionName, 15},
+		{it.Prompt, 10},
+	}
+	best := -1
+	for _, f := range fields {
+		if f.text == "" {
+			continue
+		}
+		if s, ok := fuzzyScore(strings.ToLower(f.text), token); ok {
+			val := s + f.weight
+			if val > best {
+				best = val
+			}
+		}
+	}
+	return best
+}
+
+// fuzzyScore checks if pattern is a subsequence of text, rewarding contiguous runs,
+// prefix matches, and word-boundary matches.
+func fuzzyScore(text, pattern string) (int, bool) {
+	if pattern == "" {
+		return 0, true
+	}
+	if text == pattern {
+		return 100, true
+	}
+	if strings.HasPrefix(text, pattern) {
+		return 80, true
+	}
+	if idx := strings.Index(text, pattern); idx >= 0 {
+		bonus := 55
+		if idx > 0 && isWordBoundary(rune(text[idx-1])) {
+			bonus += 15
+		}
+		return bonus - min(idx, 20), true
+	}
+
+	tRunes := []rune(text)
+	pRunes := []rune(pattern)
+	ti := 0
+	score := 0
+	consec := 0
+	for _, pr := range pRunes {
+		found := false
+		for ti < len(tRunes) {
+			if tRunes[ti] == pr {
+				score += 10
+				if ti == 0 || isWordBoundary(tRunes[ti-1]) {
+					score += 12
+				}
+				if consec > 0 {
+					score += 8
+				}
+				consec++
+				ti++
+				found = true
+				break
+			}
+			consec = 0
+			ti++
+		}
+		if !found {
+			return 0, false
+		}
+	}
+	return score, true
+}
+
+func isWordBoundary(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+}
+
+// JumpModel implements a standalone Bubble Tea v2 go-to-anything picker intended for
+// `tmux display-popup -E`.
+type JumpModel struct {
+	Items    []JumpItem
+	Filtered []JumpItem
+	Query    string
+	Selected int
+	Scroll   int
+	Chosen   *JumpItem
+
+	Theme  theme.ColorTheme
+	Icons  theme.StatusIcons
+	Width  int
+	Height int
+
+	rowYStart int
+}
+
+// NewJumpModel initializes a JumpModel with preloaded items and theme options.
+func NewJumpModel(items []JumpItem, opts map[string]string) *JumpModel {
+	m := &JumpModel{
+		Items:  items,
+		Theme:  theme.ColorsFromOptions(opts),
+		Icons:  theme.IconsFromOptions(opts),
+		Width:  72,
+		Height: 18,
+	}
+	m.refilter()
+	return m
+}
+
+func (m *JumpModel) refilter() {
+	m.Filtered = FilterJumpItems(m.Items, m.Query)
+	if m.Selected >= len(m.Filtered) {
+		m.Selected = max(0, len(m.Filtered)-1)
+	}
+	if m.Selected < 0 {
+		m.Selected = 0
+	}
+	m.Scroll = 0
+}
+
+func (m *JumpModel) Init() tea.Cmd { return nil }
+
+func (m *JumpModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.Width = msg.Width
+		m.Height = msg.Height
+		return m, nil
+
+	case tea.KeyPressMsg:
+		k := msg.String()
+		switch k {
+		case "esc", "ctrl+c":
+			m.Chosen = nil
+			return m, tea.Quit
+		case "enter":
+			if len(m.Filtered) > 0 && m.Selected >= 0 && m.Selected < len(m.Filtered) {
+				chosen := m.Filtered[m.Selected]
+				m.Chosen = &chosen
+			}
+			return m, tea.Quit
+		case "down", "ctrl+n", "ctrl+j", "tab":
+			if len(m.Filtered) > 0 {
+				m.Selected = (m.Selected + 1) % len(m.Filtered)
+			}
+			return m, nil
+		case "up", "ctrl+p", "ctrl+k", "shift+tab":
+			if len(m.Filtered) > 0 {
+				m.Selected = (m.Selected - 1 + len(m.Filtered)) % len(m.Filtered)
+			}
+			return m, nil
+		case "backspace":
+			if len(m.Query) > 0 {
+				r := []rune(m.Query)
+				m.Query = string(r[:len(r)-1])
+				m.Selected = 0
+				m.refilter()
+			}
+			return m, nil
+		case "ctrl+u":
+			if m.Query != "" {
+				m.Query = ""
+				m.Selected = 0
+				m.refilter()
+			}
+			return m, nil
+		case "ctrl+w":
+			if m.Query != "" {
+				trimmed := strings.TrimRight(m.Query, " ")
+				if idx := strings.LastIndexByte(trimmed, ' '); idx >= 0 {
+					m.Query = trimmed[:idx+1]
+				} else {
+					m.Query = ""
+				}
+				m.Selected = 0
+				m.refilter()
+			}
+			return m, nil
+		default:
+			if txt := msg.Key().Text; txt != "" {
+				m.Query += txt
+				m.Selected = 0
+				m.refilter()
+			}
+			return m, nil
+		}
+
+	case tea.MouseClickMsg:
+		ev := msg.Mouse()
+		if ev.Button == tea.MouseLeft && ev.Y >= m.rowYStart {
+			idx := m.Scroll + (ev.Y - m.rowYStart)
+			if idx >= 0 && idx < len(m.Filtered) {
+				chosen := m.Filtered[idx]
+				m.Chosen = &chosen
+				return m, tea.Quit
+			}
+		}
+		return m, nil
+
+	case tea.MouseWheelMsg:
+		ev := msg.Mouse()
+		if len(m.Filtered) == 0 {
+			return m, nil
+		}
+		switch ev.Button {
+		case tea.MouseWheelUp:
+			if m.Selected > 0 {
+				m.Selected--
+			}
+		case tea.MouseWheelDown:
+			if m.Selected+1 < len(m.Filtered) {
+				m.Selected++
+			}
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+// RenderString renders the go-to-anything picker frame.
+func (m *JumpModel) RenderString() string {
+	w := max(m.Width, 24)
+	h := max(m.Height, 6)
+
+	// Row 0: prompt + count
+	countStr := fmt.Sprintf("%d/%d", len(m.Filtered), len(m.Items))
+	promptPrefix := lipgloss.NewStyle().Foreground(m.Theme.Accent).Bold(true).Render(" > ")
+	cursor := lipgloss.NewStyle().Foreground(m.Theme.Accent).Render("█")
+	availQuery := w - 4 - displayWidth(countStr) - 2
+	qText := truncateWidth(m.Query, max(availQuery, 1))
+	leftPrompt := promptPrefix + lipgloss.NewStyle().Foreground(m.Theme.TextActive).Render(qText) + cursor
+	rightCount := lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(countStr + " ")
+	gap := max(w-lipgloss.Width(leftPrompt)-lipgloss.Width(rightCount), 0)
+	row0 := leftPrompt + strings.Repeat(" ", gap) + rightCount
+
+	// Row 1: divider
+	sep := lipgloss.NewStyle().Foreground(m.Theme.BorderInactive).Render(strings.Repeat("─", w))
+
+	// Footer: 2 lines (preview + key hints)
+	footerH := 2
+	listH := max(h-2-footerH, 1)
+	m.rowYStart = 2
+
+	if m.Selected < m.Scroll {
+		m.Scroll = m.Selected
+	}
+	if m.Selected >= m.Scroll+listH {
+		m.Scroll = m.Selected - listH + 1
+	}
+	if m.Scroll < 0 {
+		m.Scroll = 0
+	}
+
+	lines := make([]string, 0, h)
+	lines = append(lines, row0, sep)
+
+	if len(m.Filtered) == 0 {
+		lines = append(lines, centerMuted("No matching panes", w, m.Theme.TextInactive))
+		for len(lines) < 2+listH {
+			lines = append(lines, strings.Repeat(" ", w))
+		}
+	} else {
+		for i := 0; i < listH; i++ {
+			idx := m.Scroll + i
+			if idx >= len(m.Filtered) {
+				lines = append(lines, strings.Repeat(" ", w))
+				continue
+			}
+			lines = append(lines, m.renderJumpRow(m.Filtered[idx], w, idx == m.Selected))
+		}
+	}
+
+	// Footer line 1: divider or selected pane detail (cwd / prompt)
+	var detail string
+	if len(m.Filtered) > 0 && m.Selected >= 0 && m.Selected < len(m.Filtered) {
+		sel := m.Filtered[m.Selected]
+		if sel.Prompt != "" {
+			detail = sel.Prompt
+		} else {
+			detail = sel.Cwd
+		}
+	}
+	lines = append(lines, padRight(" "+lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(truncateWidth(detail, w-2)), w))
+
+	// Footer line 2: key hints
+	hints := " ↑↓/C-n/p move · Enter jump · Esc cancel"
+	lines = append(lines, padRight(lipgloss.NewStyle().Foreground(m.Theme.BorderInactive).Render(truncateWidth(hints, w)), w))
+
+	return strings.Join(lines, "\n")
+}
+
+func (m *JumpModel) renderJumpRow(it JumpItem, width int, selected bool) string {
+	bg := lipgloss.NewStyle()
+	if selected {
+		bg = bg.Background(m.Theme.SelectionBg)
+	}
+
+	marker := bg.Render(" ")
+	if it.Active {
+		marker = bg.Foreground(m.Theme.Accent).Render("┃")
+	}
+
+	var iconStyled string
+	var titleStyle lipgloss.Style
+	if it.IsAgent {
+		icon := m.Icons.StatusIcon(it.Status)
+		iconStyled = bg.Foreground(m.Theme.StatusColor(it.Status, it.Attention)).Render(icon)
+		titleStyle = bg.Foreground(m.Theme.TextActive).Bold(selected || it.Active)
+	} else {
+		iconStyled = bg.Foreground(m.Theme.TextInactive).Render("▫")
+		titleStyle = bg.Foreground(m.Theme.TextMuted).Bold(selected)
+	}
+
+	// Right-side metadata: repo (branch) · agent/session
+	var metaParts []string
+	if it.RepoName != "" {
+		if it.Branch != "" {
+			metaParts = append(metaParts, it.RepoName+" ("+it.Branch+")")
+		} else {
+			metaParts = append(metaParts, it.RepoName)
+		}
+	}
+	if it.IsAgent {
+		metaParts = append(metaParts, it.Agent.Label())
+	} else if it.SessionName != "" {
+		metaParts = append(metaParts, it.SessionName)
+	}
+	metaRaw := strings.Join(metaParts, " · ")
+
+	maxMeta := width / 2
+	metaText := truncateWidth(metaRaw, maxMeta)
+	metaW := displayWidth(metaText)
+
+	leftOverhead := 4 // marker + space + icon + space
+	rightPad := 1
+	availTitle := width - leftOverhead - metaW - rightPad - 2
+	if availTitle < 6 {
+		availTitle = max(width-leftOverhead-rightPad, 1)
+		metaText = ""
+		metaW = 0
+	}
+	titleText := truncateWidth(it.Title, availTitle)
+
+	var metaStyled string
+	if metaText != "" {
+		if it.IsAgent {
+			metaStyled = bg.Foreground(m.Theme.Branch).Render(metaText)
+		} else {
+			metaStyled = bg.Foreground(m.Theme.TextInactive).Render(metaText)
+		}
+	}
+
+	usedW := leftOverhead + displayWidth(titleText) + metaW + rightPad
+	gap := max(width-usedW, 0)
+
+	return marker + bg.Render(" ") + iconStyled + bg.Render(" ") +
+		titleStyle.Render(titleText) +
+		bg.Render(strings.Repeat(" ", gap)) +
+		metaStyled + bg.Render(" ")
+}
+
+func (m *JumpModel) View() tea.View {
+	v := tea.NewView(m.RenderString())
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
+}

@@ -12,8 +12,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
 
+	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/hook"
 	"github.com/danhper/tmux-agents/internal/notify"
+	"github.com/danhper/tmux-agents/internal/sessions"
 	"github.com/danhper/tmux-agents/internal/setup"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/tmux"
@@ -79,6 +81,7 @@ func NewRootCmd(streams IO) *cobra.Command {
 		newToggleAllCmd(streams),
 		newAutoCloseCmd(),
 		newSetStatusCmd(streams),
+		newJumpCmd(streams),
 	)
 	return root
 }
@@ -263,6 +266,43 @@ func newSetStatusCmd(streams IO) *cobra.Command {
 				}
 			})
 			return err
+		},
+	}
+}
+
+func newJumpCmd(streams IO) *cobra.Command {
+	return &cobra.Command{
+		Use:   "jump",
+		Short: "Interactive fuzzy go-to-anything picker across all tmux panes (agents ranked first)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			tc := tmux.NewClient()
+			store, _ := state.Open(state.DefaultDir(streams.Getenv))
+			var codexThreads map[string]codexdaemon.Thread
+			if sock := codexdaemon.SocketPath(streams.Getenv); sock != "" {
+				if _, err := os.Stat(sock); err == nil {
+					if cl, err := codexdaemon.Connect(ctx, sock, ResolvedVersion()); err == nil {
+						codexThreads, _ = cl.Snapshot(ctx)
+						_ = cl.Close()
+					}
+				}
+			}
+
+			items, err := tui.LoadJumpItems(ctx, tc, store, sessions.NewScanner(), codexThreads)
+			if err != nil {
+				return err
+			}
+			opts := tc.GlobalOptions(ctx)
+			model := tui.NewJumpModel(items, opts)
+			prog := tea.NewProgram(model)
+			if _, err := prog.Run(); err != nil {
+				return err
+			}
+			if model.Chosen != nil {
+				return tc.FocusPane(ctx, model.Chosen.SessionName, model.Chosen.WindowID, model.Chosen.PaneID)
+			}
+			return nil
 		},
 	}
 }
