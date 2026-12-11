@@ -71,6 +71,7 @@ var listPanesFormat = strings.Join([]string{
 	"#{pane_dead}",
 	"#{@pane_role}",
 	"#{@sidebar_pid}",
+	"#{session_attached}",
 }, fieldSep)
 
 // ListPanes queries all panes across all sessions in a single tmux call,
@@ -95,20 +96,27 @@ func (c *Client) ListPanes(ctx context.Context) ([]LivePane, error) {
 		}
 		pid, _ := strconv.Atoi(strings.TrimSpace(parts[6]))
 		sidebarPID, _ := strconv.Atoi(strings.TrimSpace(parts[12]))
+		attached := false
+		if len(parts) >= 14 {
+			if n, err := strconv.Atoi(strings.TrimSpace(parts[13])); err == nil && n > 0 {
+				attached = true
+			}
+		}
 		raw = append(raw, LivePane{
-			SessionName:    parts[0],
-			WindowID:       parts[1],
-			WindowName:     parts[2],
-			WindowActive:   parts[3] == "1",
-			PaneID:         parts[4],
-			PaneActive:     parts[5] == "1",
-			PanePID:        pid,
-			CurrentCommand: parts[7],
-			CurrentPath:    parts[8],
-			Title:          parts[9],
-			Dead:           parts[10] == "1",
-			Role:           parts[11],
-			SidebarPID:     sidebarPID,
+			SessionName:     parts[0],
+			SessionAttached: attached,
+			WindowID:        parts[1],
+			WindowName:      parts[2],
+			WindowActive:    parts[3] == "1",
+			PaneID:          parts[4],
+			PaneActive:      parts[5] == "1",
+			PanePID:         pid,
+			CurrentCommand:  parts[7],
+			CurrentPath:     parts[8],
+			Title:           parts[9],
+			Dead:            parts[10] == "1",
+			Role:            parts[11],
+			SidebarPID:      sidebarPID,
 		})
 	}
 
@@ -136,6 +144,9 @@ func (c *Client) ListPanes(ctx context.Context) ([]LivePane, error) {
 
 func paneScore(p LivePane) int {
 	score := 0
+	if p.SessionAttached {
+		score += 4
+	}
 	if p.WindowActive {
 		score += 2
 	}

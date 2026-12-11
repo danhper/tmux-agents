@@ -135,9 +135,11 @@ type (
 	sigUSR1Msg       struct{}
 
 	refreshResultMsg struct {
-		groups     []RepoGroup
-		procSnap   *proc.Snapshot
-		portsByPID map[int][]int
+		groups         []RepoGroup
+		procSnap       *proc.Snapshot
+		portsByPID     map[int][]int
+		activePaneID   string
+		sidebarFocused bool
 	}
 	gitResultMsg struct {
 		dir     string
@@ -187,12 +189,14 @@ type Model struct {
 	RepoPopupIdx int
 	GitStatus    gitinfo.Status
 
-	tabByPane     map[string]BottomTab
-	gitByDir      map[string]gitinfo.Status
-	sessionTitles map[string]string
-	codexThreads  map[string]codexdaemon.Thread
-	portsByPID    map[int][]int
-	procSnap      *proc.Snapshot
+	tabByPane        map[string]BottomTab
+	gitByDir         map[string]gitinfo.Status
+	sessionTitles    map[string]string
+	codexThreads     map[string]codexdaemon.Thread
+	portsByPID       map[int][]int
+	procSnap         *proc.Snapshot
+	sidebarFocused   bool
+	lastActivePaneID string
 
 	watcher     *state.Watcher
 	sigCh       chan os.Signal
@@ -359,8 +363,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.portsByPID != nil {
 			m.portsByPID = msg.portsByPID
 		}
+		m.sidebarFocused = msg.sidebarFocused
 		m.applySessionTitles()
-		m.restoreSelection(prevPaneID)
+		if !msg.sidebarFocused && msg.activePaneID != "" {
+			m.lastActivePaneID = msg.activePaneID
+			if !m.selectPaneByID(msg.activePaneID) {
+				m.restoreSelection(prevPaneID)
+			} else if msg.activePaneID != prevPaneID {
+				m.BottomScroll = 0
+			}
+		} else {
+			m.restoreSelection(prevPaneID)
+		}
 		if m.ActiveTab() == TabGit {
 			if p, ok := m.selectedPane(); ok && p.Cwd != "" {
 				if _, cached := m.gitByDir[p.Cwd]; !cached {
@@ -556,7 +570,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		if m.Focus == FocusPanes {
 			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
+				m.lastActivePaneID = p.PaneID
 				_ = m.Tmux.FocusPane(context.Background(), p.SessionName, p.WindowID, p.PaneID)
+				return m, m.cmdRefresh(false)
 			}
 		}
 		return m, nil
@@ -635,13 +651,16 @@ func (m *Model) handleMouseClick(ev tea.Mouse) (tea.Model, tea.Cmd) {
 			m.SelectedIdx = h.paneIndex
 			m.Focus = FocusPanes
 			m.BottomScroll = 0
+			var cmds []tea.Cmd
 			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
+				m.lastActivePaneID = p.PaneID
 				_ = m.Tmux.FocusPane(context.Background(), p.SessionName, p.WindowID, p.PaneID)
+				cmds = append(cmds, m.cmdRefresh(false))
 			}
 			if m.ActiveTab() == TabGit {
-				return m, m.cmdPollGit()
+				cmds = append(cmds, m.cmdPollGit())
 			}
-			return m, nil
+			return m, tea.Batch(cmds...)
 		}
 	}
 	return m, nil
@@ -831,6 +850,19 @@ func (m *Model) selectedRepoName() string {
 	return ""
 }
 
+func (m *Model) selectPaneByID(paneID string) bool {
+	if paneID == "" {
+		return false
+	}
+	for i, p := range m.flatFilteredPanes() {
+		if p.PaneID == paneID {
+			m.SelectedIdx = i
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Model) restoreSelection(prevPaneID string) {
 	panes := m.flatFilteredPanes()
 	if len(panes) == 0 {
@@ -946,6 +978,7 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 	codexThreads := m.codexThreads
 	prevSnap := m.procSnap
 	prevPorts := m.portsByPID
+	lastActiveID := m.lastActivePaneID
 
 	return func() tea.Msg {
 		if tc == nil || store == nil {
@@ -957,6 +990,33 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 			return nil
 		}
 		stored, _ := store.ReadAllPanes()
+
+		anyAttached := false
+		for _, lp := range livePanes {
+			if lp.SessionAttached {
+				anyAttached = true
+				break
+			}
+		}
+		isFocused := func(lp tmux.LivePane) bool {
+			if anyAttached && !lp.SessionAttached {
+				return false
+			}
+			return lp.WindowActive && lp.PaneActive
+		}
+
+		sidebarFocused := false
+		activePaneID := ""
+		for _, lp := range livePanes {
+			if !isFocused(lp) {
+				continue
+			}
+			if lp.IsSidebar() {
+				sidebarFocused = true
+			} else {
+				activePaneID = lp.PaneID
+			}
+		}
 
 		snap := prevSnap
 		portsByPID := prevPorts
@@ -1072,13 +1132,17 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 			}
 			isWT := repoID.IsWorktree || paneState.Worktree != nil
 
+			isActive := isFocused(lp)
+			if sidebarFocused && lastActiveID != "" {
+				isActive = lp.PaneID == lastActiveID
+			}
 			entries, _ := store.ReadActivity(lp.PaneID)
 			item := PaneItem{
 				PaneID:      lp.PaneID,
 				SessionName: lp.SessionName,
 				WindowID:    lp.WindowID,
 				WindowName:  lp.WindowName,
-				Active:      lp.WindowActive && lp.PaneActive,
+				Active:      isActive,
 				PanePID:     lp.PanePID,
 				Cwd:         cwd,
 				RepoKey:     repoID.GroupKey,
@@ -1111,9 +1175,11 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		})
 		return refreshResultMsg{
-			groups:     groups,
-			procSnap:   snap,
-			portsByPID: portsByPID,
+			groups:         groups,
+			procSnap:       snap,
+			portsByPID:     portsByPID,
+			activePaneID:   activePaneID,
+			sidebarFocused: sidebarFocused,
 		}
 	}
 }

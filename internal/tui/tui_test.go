@@ -193,6 +193,33 @@ func TestGitTabShowsLoadingBeforeFirstFetch(t *testing.T) {
 	}
 }
 
+func TestSelectionFollowsActiveTmuxPaneUnlessSidebarFocused(t *testing.T) {
+	groups := []RepoGroup{
+		{Key: "/a", Name: "alpha", Panes: []PaneItem{{PaneID: "%1", RepoName: "alpha", State: state.PaneState{Agent: state.AgentAgy, Status: state.StatusRunning}}}},
+		{Key: "/b", Name: "beta", Panes: []PaneItem{{PaneID: "%2", RepoName: "beta", Active: true, State: state.PaneState{Agent: state.AgentAgy, Status: state.StatusIdle}}}},
+	}
+	m := makeTestModel(32, 16, nil)
+
+	// When tmux focuses %2 (not sidebar), selection moves from default 0 (%1) to 1 (%2).
+	m.Update(refreshResultMsg{groups: groups, activePaneID: "%2", sidebarFocused: false})
+	if m.SelectedIdx != 1 || m.selectedPaneID() != "%2" {
+		t.Fatalf("expected selection to follow active pane %%2, got idx=%d id=%q", m.SelectedIdx, m.selectedPaneID())
+	}
+
+	// While sidebar is focused, user navigates up to %1; refresh must NOT overwrite cursor.
+	m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
+	m.Update(refreshResultMsg{groups: groups, activePaneID: "", sidebarFocused: true})
+	if m.SelectedIdx != 0 || m.selectedPaneID() != "%1" {
+		t.Fatalf("expected manual cursor %%1 preserved while sidebar focused, got idx=%d id=%q", m.SelectedIdx, m.selectedPaneID())
+	}
+
+	// Once user switches back to %2 in tmux, selection follows %2 again.
+	m.Update(refreshResultMsg{groups: groups, activePaneID: "%2", sidebarFocused: false})
+	if m.SelectedIdx != 1 || m.selectedPaneID() != "%2" {
+		t.Fatalf("expected selection to resync to %%2 when sidebar unfocused, got idx=%d id=%q", m.SelectedIdx, m.selectedPaneID())
+	}
+}
+
 func TestSelectedPaneRowContinuousBackground(t *testing.T) {
 	m := makeTestModel(32, 12, nil)
 	lines := m.renderPaneRow(PaneItem{

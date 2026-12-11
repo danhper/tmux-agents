@@ -26,19 +26,20 @@ const (
 
 // LivePane holds tmux-native metadata for one pane returned by `list-panes -a`.
 type LivePane struct {
-	SessionName    string
-	WindowID       string
-	WindowName     string
-	WindowActive   bool
-	PaneID         string
-	PaneActive     bool
-	PanePID        int
-	CurrentCommand string
-	CurrentPath    string
-	Title          string
-	Dead           bool
-	Role           string
-	SidebarPID     int
+	SessionName     string
+	SessionAttached bool
+	WindowID        string
+	WindowName      string
+	WindowActive    bool
+	PaneID          string
+	PaneActive      bool
+	PanePID         int
+	CurrentCommand  string
+	CurrentPath     string
+	Title           string
+	Dead            bool
+	Role            string
+	SidebarPID      int
 }
 
 // IsSidebar reports whether this pane is a sidebar instance.
