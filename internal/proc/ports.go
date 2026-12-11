@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/danhper/tmux-agents/internal/state"
 )
 
 // ListeningPortsByPID queries `lsof -iTCP -sTCP:LISTEN -nP -F pn` and returns a map of PID -> ports.
@@ -70,7 +72,12 @@ func ParseLsofPorts(output string) map[int][]int {
 	return out
 }
 
-// PanePorts aggregates sorted unique listening ports across rootPID and all descendants.
+// maxDevServerPort excludes OS ephemeral ports (Linux 32768-60999, macOS 49152-65535)
+// commonly bound by internal RPC/IPC/MCP servers.
+const maxDevServerPort = 32767
+
+// PanePorts aggregates sorted unique listening dev-server ports across rootPID and
+// its descendants, excluding ephemeral ports and ports bound directly by agent binaries.
 func (s *Snapshot) PanePorts(rootPID int, byPID map[int][]int) []int {
 	if s == nil || len(byPID) == 0 || rootPID <= 0 {
 		return nil
@@ -78,7 +85,13 @@ func (s *Snapshot) PanePorts(rootPID int, byPID map[int][]int) []int {
 	seen := make(map[int]bool)
 	var ports []int
 	for _, pid := range s.Descendants(rootPID) {
+		if e, ok := s.byPID[pid]; ok && classifyEntry(e) != state.AgentUnknown {
+			continue
+		}
 		for _, port := range byPID[pid] {
+			if port > maxDevServerPort {
+				continue
+			}
 			if !seen[port] {
 				seen[port] = true
 				ports = append(ports, port)

@@ -74,8 +74,10 @@ func TestParseLsofPortsAndPanePorts(t *testing.T) {
 10 1 zsh -zsh
 11 10 node node server.js
 12 11 python python -m http.server 8000
+13 10 claude claude
+14 13 node node mcp-helper.js
 `
-	lsof := "p11\nn*:3000\nn127.0.0.1:3000\np12\nn[::1]:8000\n"
+	lsof := "p11\nn*:3000\nn127.0.0.1:3000\np12\nn[::1]:8000\np13\nn127.0.0.1:9999\np14\nn127.0.0.1:44935\n"
 	snap := ParsePS(ps)
 	byPID := ParseLsofPorts(lsof)
 	got := snap.PanePorts(10, byPID)
