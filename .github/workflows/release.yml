@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: CGO_ENABLED=0 go vet ./...
+      - name: Test
+        run: GORACE=atexit_sleep_ms=0 go test -race ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build release archives
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          targets=(
+            "darwin/amd64"
+            "darwin/arm64"
+            "linux/amd64"
+            "linux/arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            stage="$(mktemp -d)"
+
+            echo "Building ${goos}/${goarch}..."
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build \
+              -trimpath \
+              -ldflags "-s -w -X github.com/danhper/tmux-agents/internal/cli.Version=${VERSION}" \
+              -o "${stage}/tmux-agents" \
+              ./cmd/tmux-agents
+
+            if [[ "${goos}" == "linux" && "${goarch}" == "amd64" ]]; then
+              actual_version="$("${stage}/tmux-agents" version)"
+              echo "Verified version: ${actual_version}"
+              test "${actual_version}" = "${VERSION}"
+            fi
+
+            cp LICENSE README.md "${stage}/"
+            tar -czf "dist/tmux-agents-${goos}-${goarch}.tar.gz" -C "${stage}" tmux-agents LICENSE README.md
+            rm -rf "${stage}"
+          done
+
+          (cd dist && sha256sum tmux-agents-*.tar.gz > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            args=(--verify-tag --generate-notes --title "${TAG}")
+            if [[ "${TAG}" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${TAG}" dist/* "${args[@]}"
+          fi
