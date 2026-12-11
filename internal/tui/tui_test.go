@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/goldentest"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/theme"
+	"github.com/danhper/tmux-agents/internal/tmux"
 )
 
 func fixedNow() time.Time {
@@ -333,5 +335,354 @@ func TestSelectionBackgroundHiddenWhenSidebarUnfocused(t *testing.T) {
 	focused := m.RenderString()
 	if !strings.Contains(focused, "48;5;236") {
 		t.Fatalf("expected selection background when sidebar focused, got:\n%q", focused)
+	}
+}
+
+func TestWindowWithoutAgentDefaultsToGitAndShowsNoActivity(t *testing.T) {
+	groups := []RepoGroup{
+		{
+			Key:  "/work/repo-a",
+			Name: "repo-a",
+			Panes: []PaneItem{
+				{
+					PaneID:       "%1",
+					WindowID:     "@1",
+					Cwd:          "/work/repo-a",
+					RepoName:     "repo-a",
+					SessionTitle: "Agent in window 1",
+					State: state.PaneState{
+						PaneID:         "%1",
+						Agent:          state.AgentClaude,
+						Status:         state.StatusIdle,
+						LatestResponse: "Window 1 secret response",
+					},
+					Activity: []state.ActivityEntry{
+						{Timestamp: 1700000100, Tool: "Read", Label: "window1_file.go"},
+					},
+				},
+			},
+		},
+	}
+
+	m := makeTestModel(36, 20, nil)
+	m.SelectedIdx = -1
+	m.Git = gitinfo.NewPoller()
+	m.gitByDir = map[string]gitinfo.Status{
+		"/work/repo-a": {IsRepo: true, Branch: "branch-window-1"},
+	}
+
+	// Active window @2 has only a plain shell pane %5 (no agent running).
+	_, cmd := m.Update(refreshResultMsg{
+		groups:         groups,
+		activePaneID:   "%5",
+		activeWindowID: "@2",
+		activePaneCwd:  "/work/repo-b",
+		sidebarFocused: false,
+	})
+	if m.SelectedIdx != -1 || m.selectedPaneID() != "" {
+		t.Fatalf("expected no selected agent pane in window without agent, got idx=%d id=%q", m.SelectedIdx, m.selectedPaneID())
+	}
+	if m.ActiveTab() != TabGit {
+		t.Fatalf("expected Git tab focused by default in window without agent, got %v", m.ActiveTab())
+	}
+	if cmd == nil {
+		t.Fatal("expected git poll command for uncached active pane cwd /work/repo-b")
+	}
+
+	// Before git fetch completes, should show loading and must NOT leak window 1's git or activity.
+	beforeGit := ansi.Strip(m.RenderString())
+	if !strings.Contains(beforeGit, "Loading git status…") {
+		t.Fatalf("expected loading git status for window 2, got:\n%s", beforeGit)
+	}
+	if strings.Contains(beforeGit, "branch-window-1") || strings.Contains(beforeGit, "window1_file.go") || strings.Contains(beforeGit, "Window 1 secret response") {
+		t.Fatalf("leaked window 1 data in window 2:\n%s", beforeGit)
+	}
+
+	// Once git fetch completes for /work/repo-b, Git tab shows window 2's branch.
+	m.Update(gitResultMsg{
+		dir:    "/work/repo-b",
+		status: gitinfo.Status{IsRepo: true, Branch: "branch-window-2"},
+	})
+	withGit := ansi.Strip(m.RenderString())
+	if !strings.Contains(withGit, "branch-window-2") {
+		t.Fatalf("expected window 2 branch in Git tab, got:\n%s", withGit)
+	}
+
+	// Switching to Activity tab (shift+tab) must show "No activity" and NOT window 1's activity.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	if m.ActiveTab() != TabActivity {
+		t.Fatalf("expected Activity tab after shift+tab, got %v", m.ActiveTab())
+	}
+	if m.SelectedIdx != -1 {
+		t.Fatalf("expected SelectedIdx to stay -1 on shift+tab, got %d", m.SelectedIdx)
+	}
+	actView := ansi.Strip(m.RenderString())
+	if !strings.Contains(actView, "No activity") {
+		t.Fatalf("expected 'No activity' in Activity tab, got:\n%s", actView)
+	}
+	if strings.Contains(actView, "window1_file.go") || strings.Contains(actView, "Window 1 secret response") {
+		t.Fatalf("Activity tab leaked another window's activity:\n%s", actView)
+	}
+
+	// Subsequent refresh while sidebar is focused in window @2 preserves no-agent state.
+	m.Update(refreshResultMsg{
+		groups:         groups,
+		activePaneID:   "",
+		activeWindowID: "@2",
+		activePaneCwd:  "/work/repo-b",
+		sidebarFocused: true,
+	})
+	if m.SelectedIdx != -1 || m.ActiveTab() != TabActivity {
+		t.Fatalf("expected sidebar-focused refresh in window 2 to preserve no-agent Activity tab, got idx=%d tab=%v", m.SelectedIdx, m.ActiveTab())
+	}
+	actView2 := ansi.Strip(m.RenderString())
+	if !strings.Contains(actView2, "No activity") || strings.Contains(actView2, "window1_file.go") {
+		t.Fatalf("expected 'No activity' without window 1 leak after refresh, got:\n%s", actView2)
+	}
+
+	// Switching back to window @1 (agent %1) selects %1 and shows its activity.
+	m.Update(refreshResultMsg{
+		groups:         groups,
+		activePaneID:   "%1",
+		activeWindowID: "@1",
+		activePaneCwd:  "/work/repo-a",
+		sidebarFocused: false,
+	})
+	if m.SelectedIdx != 0 || m.selectedPaneID() != "%1" || m.ActiveTab() != TabActivity {
+		t.Fatalf("expected window 1 agent %%1 on Activity tab, got idx=%d id=%q tab=%v", m.SelectedIdx, m.selectedPaneID(), m.ActiveTab())
+	}
+	win1View := ansi.Strip(m.RenderString())
+	if !strings.Contains(win1View, "window1_file.go") {
+		t.Fatalf("expected window 1 activity when focused on window 1, got:\n%s", win1View)
+	}
+}
+
+func TestWindowWithoutAgentClickActivityAndManualBrowse(t *testing.T) {
+	groups := []RepoGroup{
+		{
+			Key:  "/work/repo-a",
+			Name: "repo-a",
+			Panes: []PaneItem{
+				{
+					PaneID:   "%1",
+					WindowID: "@1",
+					Cwd:      "/work/repo-a",
+					RepoName: "repo-a",
+					State:    state.PaneState{PaneID: "%1", Agent: state.AgentClaude, Status: state.StatusIdle},
+					Activity: []state.ActivityEntry{{Timestamp: 1700000100, Tool: "Bash", Label: "echo from-win-1"}},
+				},
+			},
+		},
+	}
+
+	m := makeTestModel(36, 20, nil)
+	m.SelectedIdx = -1
+	m.Git = gitinfo.NewPoller()
+	m.gitByDir = map[string]gitinfo.Status{
+		"/work/repo-b": {IsRepo: true, Branch: "win2-branch"},
+	}
+
+	m.Update(refreshResultMsg{
+		groups:         groups,
+		activePaneID:   "%5",
+		activeWindowID: "@2",
+		activePaneCwd:  "/work/repo-b",
+		sidebarFocused: false,
+	})
+	_ = m.RenderString() // populate bottomHits
+
+	// Clicking Activity tab focuses bottom panel on Activity with "No activity".
+	m.Update(tea.MouseClickMsg(tea.Mouse{
+		Button: tea.MouseLeft,
+		X:      m.bottomHits.actStart + 1,
+		Y:      m.bottomHits.y,
+	}))
+	if m.ActiveTab() != TabActivity || m.Focus != FocusBottom || m.SelectedIdx != -1 {
+		t.Fatalf("expected Activity tab focused with no agent selected, got tab=%v focus=%v idx=%d", m.ActiveTab(), m.Focus, m.SelectedIdx)
+	}
+	actOut := ansi.Strip(m.RenderString())
+	if !strings.Contains(actOut, "No activity") || strings.Contains(actOut, "echo from-win-1") {
+		t.Fatalf("expected 'No activity' without win1 leak after clicking Activity tab, got:\n%s", actOut)
+	}
+
+	// Clicking Git tab returns to Git status of window 2.
+	_, gitCmd := m.Update(tea.MouseClickMsg(tea.Mouse{
+		Button: tea.MouseLeft,
+		X:      m.bottomHits.gitStart + 1,
+		Y:      m.bottomHits.y,
+	}))
+	if m.ActiveTab() != TabGit || gitCmd == nil {
+		t.Fatalf("expected Git tab and poll cmd after clicking Git tab, got tab=%v cmd=%v", m.ActiveTab(), gitCmd)
+	}
+	if !strings.Contains(ansi.Strip(m.RenderString()), "win2-branch") {
+		t.Fatalf("expected win2-branch in Git tab")
+	}
+
+	// Manually navigating pane list with Esc + j lets user inspect %1.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	if m.SelectedIdx != 0 || m.selectedPaneID() != "%1" {
+		t.Fatalf("expected manual browse to select %%1, got idx=%d id=%q", m.SelectedIdx, m.selectedPaneID())
+	}
+	if !strings.Contains(ansi.Strip(m.RenderString()), "echo from-win-1") {
+		t.Fatalf("expected %%1 activity when explicitly selected in sidebar")
+	}
+
+	// Unfocusing sidebar back to window 2 shell resets selection to -1 and returns to Git tab.
+	m.Update(refreshResultMsg{
+		groups:         groups,
+		activePaneID:   "%5",
+		activeWindowID: "@2",
+		activePaneCwd:  "/work/repo-b",
+		sidebarFocused: false,
+	})
+	if m.SelectedIdx != -1 || m.ActiveTab() != TabGit {
+		t.Fatalf("expected reset to no-agent Git tab when returning to window 2 shell, got idx=%d tab=%v", m.SelectedIdx, m.ActiveTab())
+	}
+}
+
+func TestWindowWithSplitShellKeepsSameWindowAgent(t *testing.T) {
+	groups := []RepoGroup{
+		{
+			Key:  "/work/a",
+			Name: "a",
+			Panes: []PaneItem{
+				{PaneID: "%1", WindowID: "@1", Cwd: "/work/a", RepoName: "a", State: state.PaneState{PaneID: "%1", Agent: state.AgentClaude, Status: state.StatusIdle}},
+			},
+		},
+		{
+			Key:  "/work/c",
+			Name: "c",
+			Panes: []PaneItem{
+				{PaneID: "%3", WindowID: "@3", Cwd: "/work/c", RepoName: "c", State: state.PaneState{PaneID: "%3", Agent: state.AgentCodex, Status: state.StatusRunning}},
+			},
+		},
+	}
+	m := makeTestModel(32, 16, groups)
+
+	// Focus is on shell split %4 inside window @3, which also contains agent %3.
+	m.Update(refreshResultMsg{
+		groups:         groups,
+		activePaneID:   "%4",
+		activeWindowID: "@3",
+		activePaneCwd:  "/work/c",
+		sidebarFocused: false,
+	})
+	if m.selectedPaneID() != "%3" || m.ActiveTab() != TabActivity {
+		t.Fatalf("expected same-window agent %%3 selected on Activity tab, got id=%q tab=%v", m.selectedPaneID(), m.ActiveTab())
+	}
+}
+
+func TestAgentStartsAndExitsInPaneTransitionsDefaultTab(t *testing.T) {
+	m := makeTestModel(32, 16, nil)
+	m.SelectedIdx = -1
+
+	// Initially window @2 pane %5 has no agent -> Git tab by default.
+	m.Update(refreshResultMsg{
+		groups:         nil,
+		activePaneID:   "%5",
+		activeWindowID: "@2",
+		activePaneCwd:  "/work/repo",
+		sidebarFocused: false,
+	})
+	if m.ActiveTab() != TabGit || m.SelectedIdx != -1 {
+		t.Fatalf("expected TabGit with no agent, got tab=%v idx=%d", m.ActiveTab(), m.SelectedIdx)
+	}
+
+	// Agent starts in %5 -> switches to TabActivity automatically.
+	withAgent := []RepoGroup{
+		{
+			Key:  "/work/repo",
+			Name: "repo",
+			Panes: []PaneItem{
+				{PaneID: "%5", WindowID: "@2", Cwd: "/work/repo", RepoName: "repo", State: state.PaneState{PaneID: "%5", Agent: state.AgentClaude, Status: state.StatusRunning}},
+			},
+		},
+	}
+	m.Update(refreshResultMsg{
+		groups:         withAgent,
+		activePaneID:   "%5",
+		activeWindowID: "@2",
+		activePaneCwd:  "/work/repo",
+		sidebarFocused: false,
+	})
+	if m.ActiveTab() != TabActivity || m.selectedPaneID() != "%5" {
+		t.Fatalf("expected TabActivity when agent starts in %%5, got tab=%v id=%q", m.ActiveTab(), m.selectedPaneID())
+	}
+
+	// User toggles to Git and back to Activity while agent is running.
+	m.setActiveTab(TabGit)
+	m.setActiveTab(TabActivity)
+
+	// Agent exits in %5 -> transitions back to TabGit by default (not stuck on agent's TabActivity).
+	m.Update(refreshResultMsg{
+		groups:         nil,
+		activePaneID:   "%5",
+		activeWindowID: "@2",
+		activePaneCwd:  "/work/repo",
+		sidebarFocused: false,
+	})
+	if m.ActiveTab() != TabGit || m.SelectedIdx != -1 {
+		t.Fatalf("expected TabGit after agent exits %%5, got tab=%v idx=%d", m.ActiveTab(), m.SelectedIdx)
+	}
+}
+
+type fakeTmuxRunner struct {
+	listPanesOut string
+}
+
+func (f fakeTmuxRunner) Run(_ context.Context, args ...string) (string, error) {
+	if len(args) > 0 && args[0] == "list-panes" {
+		return f.listPanesOut, nil
+	}
+	return "", nil
+}
+
+func TestCmdRefreshScopesToSelfWindow(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WritePane(&state.PaneState{
+		PaneID: "%1",
+		Agent:  state.AgentClaude,
+		Status: state.StatusRunning,
+		Cwd:    "/work/repo-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sep := "\x1f"
+	row := func(sess, winID, winName, winActive, paneID, paneActive, pid, cmd, path, title, dead, role, sidebarPID, attached string) string {
+		return strings.Join([]string{sess, winID, winName, winActive, paneID, paneActive, pid, cmd, path, title, dead, role, sidebarPID, attached}, sep)
+	}
+	listOut := strings.Join([]string{
+		row("main", "@1", "agent", "1", "%1", "1", "1001", "claude", "/work/repo-a", "", "0", "", "", "1"),
+		row("main", "@1", "agent", "1", "%10", "0", "1002", "tmux-agents", "/work/repo-a", "", "0", "sidebar", "1002", "1"),
+		row("main", "@2", "shell", "0", "%5", "1", "2001", "zsh", "/work/repo-b", "", "0", "", "", "1"),
+		row("main", "@2", "shell", "0", "%20", "0", "2002", "tmux-agents", "/work/repo-b", "", "0", "sidebar", "2002", "1"),
+	}, "\n")
+
+	m := NewModel(store, &tmux.Client{Runner: fakeTmuxRunner{listPanesOut: listOut}}, "%20", "test")
+	defer m.Close()
+
+	msg := m.cmdRefresh(false)()
+	res, ok := msg.(refreshResultMsg)
+	if !ok {
+		t.Fatalf("expected refreshResultMsg, got %T", msg)
+	}
+	if res.activeWindowID != "@2" || res.activePaneID != "%5" || res.activePaneCwd != "/work/repo-b" || res.sidebarFocused {
+		t.Fatalf("unexpected refresh result for window @2 sidebar: %+v", res)
+	}
+	if len(res.groups) != 1 || len(res.groups[0].Panes) != 1 {
+		t.Fatalf("expected 1 agent pane in groups, got %+v", res.groups)
+	}
+	if res.groups[0].Panes[0].Active {
+		t.Fatalf("expected window @1 agent pane %%1 not marked active in window @2 sidebar")
+	}
+
+	m.Update(res)
+	if m.SelectedIdx != -1 || m.ActiveTab() != TabGit {
+		t.Fatalf("expected window @2 sidebar to have no agent selected and default to TabGit, got idx=%d tab=%v", m.SelectedIdx, m.ActiveTab())
 	}
 }
