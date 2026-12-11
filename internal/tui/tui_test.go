@@ -157,3 +157,34 @@ func TestGoldenRepoPopupAndNavigation(t *testing.T) {
 		t.Fatalf("expected 1 filtered pane for beta, got %d", got)
 	}
 }
+
+func TestSelectedPaneRowContinuousBackground(t *testing.T) {
+	m := makeTestModel(32, 12, nil)
+	lines := m.renderPaneRow(PaneItem{
+		PaneID:       "%1",
+		Active:       true,
+		SessionTitle: "Test",
+		State: state.PaneState{
+			Agent:          state.AgentClaude,
+			Status:         state.StatusRunning,
+			PermissionMode: state.PermAuto,
+			StartedAt:      1700000000,
+		},
+	}, 32, true)
+	if len(lines) == 0 {
+		t.Fatal("expected at least one rendered line")
+	}
+	line1 := lines[0]
+	if !strings.HasPrefix(line1, "\x1b[") {
+		t.Fatalf("expected line1 prefix to be styled, got %q", line1)
+	}
+	// Every reset (\x1b[m) before the end of the line must immediately open another SGR sequence,
+	// leaving no unstyled spaces (cutouts) in the selection background.
+	trimmed := strings.TrimSuffix(line1, "\x1b[m")
+	if strings.Contains(trimmed, "\x1b[m ") {
+		t.Fatalf("found unstyled space cutout in selected row line1: %q", line1)
+	}
+	if !strings.Contains(line1, "48;5;236") {
+		t.Fatalf("expected default SelectionBg (236) in line1, got %q", line1)
+	}
+}

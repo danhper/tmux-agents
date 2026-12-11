@@ -208,9 +208,9 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 		bg = bg.Background(m.Theme.SelectionBg)
 	}
 
-	prefix := "  "
+	prefix := bg.Render("  ")
 	if p.Active {
-		prefix = lipgloss.NewStyle().Foreground(m.Theme.Accent).Render("┃") + " "
+		prefix = bg.Foreground(m.Theme.Accent).Render("┃") + bg.Render(" ")
 	}
 
 	// Line 1: status icon + title/agent + permission badge + right-aligned elapsed timer
@@ -241,7 +241,7 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 		case state.PermAuto, state.PermAcceptEdits:
 			badgeColor = m.Theme.BadgeAuto
 		}
-		badgeStyled = " " + bg.Foreground(badgeColor).Bold(true).Render(badge)
+		badgeStyled = bg.Render(" ") + bg.Foreground(badgeColor).Bold(true).Render(badge)
 		badgeW = 1 + displayWidth(badge)
 	}
 
@@ -253,7 +253,7 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 	var elapsedStyled string
 	if elapsed != "" {
 		elapsedW = 1 + displayWidth(elapsed)
-		elapsedStyled = " " + bg.Foreground(m.Theme.TextInactive).Render(elapsed)
+		elapsedStyled = bg.Render(" ") + bg.Foreground(m.Theme.TextInactive).Render(elapsed)
 	}
 
 	// Prefix (2) + icon (displayWidth) + space (1) = left overhead

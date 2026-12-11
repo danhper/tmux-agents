@@ -75,7 +75,7 @@ func DefaultColors() ColorTheme {
 		SessionHeader:     lipgloss.Color("39"),
 		Port:              lipgloss.Color("246"),
 		WaitReason:        lipgloss.Color("221"),
-		SelectionBg:       lipgloss.Color("239"),
+		SelectionBg:       lipgloss.Color("236"),
 		Branch:            lipgloss.Color("109"),
 		BadgeDanger:       lipgloss.Color("167"),
 		BadgeAuto:         lipgloss.Color("221"),
