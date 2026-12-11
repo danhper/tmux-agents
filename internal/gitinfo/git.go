@@ -289,8 +289,14 @@ func runGit(ctx context.Context, dir string, timeout time.Duration, args ...stri
 
 func resolvePath(base, p string) string {
 	p = strings.TrimSpace(p)
+	var full string
 	if filepath.IsAbs(p) {
-		return filepath.Clean(p)
+		full = filepath.Clean(p)
+	} else {
+		full = filepath.Clean(filepath.Join(base, p))
 	}
-	return filepath.Clean(filepath.Join(base, p))
+	if real, err := filepath.EvalSymlinks(full); err == nil {
+		return filepath.Clean(real)
+	}
+	return full
 }

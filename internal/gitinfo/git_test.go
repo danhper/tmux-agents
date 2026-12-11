@@ -63,6 +63,16 @@ func TestProbeRepoAndWorktreeShareGroup(t *testing.T) {
 	if wtID.Branch != "feat/x" {
 		t.Fatalf("wt branch = %q, want feat/x", wtID.Branch)
 	}
+
+	// Symlinked path to main repo must share the same GroupKey (e.g. macOS /var -> /private/var).
+	symRoot := filepath.Join(root, "sym-link")
+	if err := os.Symlink(mainRepo, symRoot); err != nil {
+		t.Fatal(err)
+	}
+	symID := ProbeRepo(context.Background(), symRoot)
+	if symID.GroupKey != mainID.GroupKey || symID.GroupKey != wtID.GroupKey {
+		t.Fatalf("expected symlinked repo to share GroupKey: sym=%q main=%q wt=%q", symID.GroupKey, mainID.GroupKey, wtID.GroupKey)
+	}
 }
 
 func runCmd(t *testing.T, dir, name string, args ...string) {
