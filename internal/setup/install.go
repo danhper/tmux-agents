@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,7 +78,7 @@ func Manifest(opts Options) ([]byte, error) {
 			},
 		},
 	}
-	return json.MarshalIndent(m, "", "  ")
+	return marshalJSONIndent(m)
 }
 
 // Snippet returns the formatted JSON hook snippet for a single agent.
@@ -85,13 +86,13 @@ func Snippet(agentName string, opts Options) ([]byte, error) {
 	_, _, bin := opts.resolve()
 	switch state.ParseAgent(agentName) {
 	case state.AgentClaude:
-		return json.MarshalIndent(claudeSnippet(bin), "", "  ")
+		return marshalJSONIndent(claudeSnippet(bin))
 	case state.AgentCodex:
-		return json.MarshalIndent(codexSnippet(bin), "", "  ")
+		return marshalJSONIndent(codexSnippet(bin))
 	case state.AgentCursor:
-		return json.MarshalIndent(cursorSnippet(bin), "", "  ")
+		return marshalJSONIndent(cursorSnippet(bin))
 	case state.AgentAgy:
-		return json.MarshalIndent(agySnippet(bin), "", "  ")
+		return marshalJSONIndent(agySnippet(bin))
 	case state.AgentOpenCode:
 		return nil, errors.New("opencode uses a TUI plugin; run `tmux-agents setup opencode --install`")
 	default:
@@ -232,7 +233,7 @@ func installClaude(home string, getenv func(string) string, bin string) (string,
 	hooksMap := ensureObject(doc, "hooks")
 	for _, reg := range (adapter.Claude{}).Registrations() {
 		cmd := hookCmd(bin, state.AgentClaude, reg.Kind)
-		hooksMap[reg.Trigger] = mergeMatcherHook(hooksMap[reg.Trigger], reg.Matcher, cmd)
+		hooksMap[reg.Trigger] = mergeMatcherHook(hooksMap[reg.Trigger], reg.Matcher, cmd, state.AgentClaude, reg.Kind)
 	}
 	if err := writeJSONWithBackup(path, existing, doc); err != nil {
 		return "", err
@@ -253,7 +254,7 @@ func installCodex(home string, getenv func(string) string, bin string) (string, 
 	hooksMap := ensureObject(doc, "hooks")
 	for _, reg := range (adapter.Codex{}).Registrations() {
 		cmd := hookCmd(bin, state.AgentCodex, reg.Kind)
-		hooksMap[reg.Trigger] = mergeMatcherHook(hooksMap[reg.Trigger], reg.Matcher, cmd)
+		hooksMap[reg.Trigger] = mergeMatcherHook(hooksMap[reg.Trigger], reg.Matcher, cmd, state.AgentCodex, reg.Kind)
 	}
 	if err := writeJSONWithBackup(hooksPath, existing, doc); err != nil {
 		return "", err
@@ -301,7 +302,7 @@ func installCursor(home, bin string) (string, error) {
 	hooksMap := ensureObject(doc, "hooks")
 	for _, reg := range (adapter.Cursor{}).Registrations() {
 		cmd := hookCmd(bin, state.AgentCursor, reg.Kind)
-		hooksMap[reg.Trigger] = mergeFlatCommandHook(hooksMap[reg.Trigger], cmd)
+		hooksMap[reg.Trigger] = mergeFlatCommandHook(hooksMap[reg.Trigger], cmd, state.AgentCursor, reg.Kind)
 	}
 	if err := writeJSONWithBackup(path, existing, doc); err != nil {
 		return "", err
@@ -346,20 +347,55 @@ func installOpenCode(home string, getenv func(string) string) (string, error) {
 	return target, nil
 }
 
-func mergeMatcherHook(existing any, matcher, cmd string) []any {
+func mergeMatcherHook(existing any, matcher, cmd string, agent state.AgentType, kind adapter.EventKind) []any {
 	list, _ := existing.([]any)
-	// Check if command is already registered anywhere in this trigger's list.
+	out := make([]any, 0, len(list)+1)
+	matched := false
+
 	for _, item := range list {
 		obj, ok := item.(map[string]any)
 		if !ok {
+			out = append(out, item)
 			continue
 		}
-		inner, _ := obj["hooks"].([]any)
+		inner, hasInner := obj["hooks"].([]any)
+		if !hasInner {
+			out = append(out, item)
+			continue
+		}
+
+		filtered := make([]any, 0, len(inner))
+		entryMatched := false
 		for _, h := range inner {
-			if hm, ok := h.(map[string]any); ok && hm["command"] == cmd {
-				return list
+			hm, ok := h.(map[string]any)
+			if !ok {
+				filtered = append(filtered, h)
+				continue
+			}
+			existingCmd, _ := hm["command"].(string)
+			if !isSameTmuxAgentsHook(existingCmd, cmd, agent, kind) {
+				filtered = append(filtered, h)
+				continue
+			}
+			if !matched {
+				hm["command"] = cmd
+				filtered = append(filtered, hm)
+				matched = true
+				entryMatched = true
 			}
 		}
+		if len(filtered) == 0 {
+			continue
+		}
+		obj["hooks"] = filtered
+		if entryMatched && len(filtered) == 1 && matcher != "" {
+			obj["matcher"] = matcher
+		}
+		out = append(out, obj)
+	}
+
+	if matched {
+		return out
 	}
 	entry := map[string]any{
 		"hooks": []any{
@@ -372,17 +408,115 @@ func mergeMatcherHook(existing any, matcher, cmd string) []any {
 	if matcher != "" {
 		entry["matcher"] = matcher
 	}
-	return append(list, entry)
+	return append(out, entry)
 }
 
-func mergeFlatCommandHook(existing any, cmd string) []any {
+func mergeFlatCommandHook(existing any, cmd string, agent state.AgentType, kind adapter.EventKind) []any {
 	list, _ := existing.([]any)
+	out := make([]any, 0, len(list)+1)
+	matched := false
+
 	for _, item := range list {
-		if obj, ok := item.(map[string]any); ok && obj["command"] == cmd {
-			return list
+		obj, ok := item.(map[string]any)
+		if !ok {
+			out = append(out, item)
+			continue
+		}
+		existingCmd, _ := obj["command"].(string)
+		if !isSameTmuxAgentsHook(existingCmd, cmd, agent, kind) {
+			out = append(out, item)
+			continue
+		}
+		if !matched {
+			obj["command"] = cmd
+			out = append(out, obj)
+			matched = true
 		}
 	}
-	return append(list, map[string]any{"command": cmd})
+	if matched {
+		return out
+	}
+	return append(out, map[string]any{"command": cmd})
+}
+
+func isSameTmuxAgentsHook(existingCmd, targetCmd string, agent state.AgentType, kind adapter.EventKind) bool {
+	if existingCmd == targetCmd {
+		return true
+	}
+	suffix := fmt.Sprintf(" hook %s %s", agent, kind)
+	prefix, ok := strings.CutSuffix(strings.TrimSpace(existingCmd), suffix)
+	if !ok {
+		return false
+	}
+	bin, ok := unquoteSingleShellWord(strings.TrimSpace(prefix))
+	if !ok || bin == "" {
+		return false
+	}
+	base := filepath.Base(bin)
+	return base == "tmux-agents" || base == "tmux-agents.exe"
+}
+
+func unquoteSingleShellWord(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	var b strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			b.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				b.WriteByte(c)
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '"':
+				inDouble = false
+			case '\\':
+				if i+1 < len(s) {
+					next := s[i+1]
+					if next == '"' || next == '\\' || next == '$' || next == '`' {
+						b.WriteByte(next)
+						i++
+						continue
+					}
+				}
+				b.WriteByte(c)
+			case '$', '`':
+				return "", false
+			default:
+				b.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '\\':
+			escaped = true
+		case ' ', '\t', '\n', '\r', ';', '&', '|', '<', '>', '(', ')', '$', '`':
+			return "", false
+		default:
+			b.WriteByte(c)
+		}
+	}
+	if inSingle || inDouble || escaped {
+		return "", false
+	}
+	return b.String(), true
 }
 
 func readFileOrEmpty(path string) (string, error) {
@@ -419,8 +553,19 @@ func ensureObject(parent map[string]any, key string) map[string]any {
 	return obj
 }
 
+func marshalJSONIndent(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 func writeJSONWithBackup(path, existing string, doc map[string]any) error {
-	encoded, err := json.MarshalIndent(doc, "", "  ")
+	encoded, err := marshalJSONIndent(doc)
 	if err != nil {
 		return err
 	}

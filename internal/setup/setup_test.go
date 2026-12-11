@@ -89,3 +89,122 @@ func TestInstallAllFiveAgentsIdempotentAndPreservesExisting(t *testing.T) {
 		t.Fatalf("invalid manifest JSON: %v", err)
 	}
 }
+
+func TestInstallReplacesStaleBinaryAndDeduplicates(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(string) string { return "" }
+
+	// Seed Codex with an unrelated hook using shell operators, a duplicate stale tmux-agents entry,
+	// and a custom wrapper hook that should not be touched.
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orcaCmd := `if [ -n "${ORCA-}" ] && [ -f /tmp/hook.sh ]; then /bin/sh /tmp/hook.sh >/dev/null 2>&1; fi`
+	wrapperCmd := `echo wrapped && /old/bin/tmux-agents hook codex stop`
+	codexSeed := map[string]any{
+		"hooks": map[string]any{
+			"Stop": []any{
+				map[string]any{
+					"hooks": []any{
+						map[string]any{"type": "command", "command": orcaCmd},
+					},
+				},
+				map[string]any{
+					"hooks": []any{
+						map[string]any{"type": "command", "command": "/old/go/bin/tmux-agents hook codex stop"},
+					},
+				},
+				map[string]any{
+					"hooks": []any{
+						map[string]any{"type": "command", "command": `'/old path/tmux-agents' hook codex stop`},
+						map[string]any{"type": "command", "command": wrapperCmd},
+					},
+				},
+			},
+		},
+	}
+	seedBytes, err := marshalJSONIndent(codexSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "hooks.json"), seedBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First install with binary A across all JSON-hook agents, then reinstall with binary B (with spaces).
+	binA := "/old/go/bin/tmux-agents"
+	binB := "/Users/test user/.local/bin/tmux-agents"
+	for _, agent := range []string{"claude", "codex", "cursor", "agy"} {
+		if _, err := Install(agent, Options{HomeDir: home, Getenv: getenv, Binary: binA}); err != nil {
+			t.Fatalf("Install(%s, binA): %v", agent, err)
+		}
+		path, err := Install(agent, Options{HomeDir: home, Getenv: getenv, Binary: binB})
+		if err != nil {
+			t.Fatalf("Install(%s, binB): %v", agent, err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content := string(data)
+		if strings.Contains(content, "/old/go/bin/tmux-agents") && agent != "codex" {
+			t.Fatalf("%s still contains stale binary path:\n%s", agent, content)
+		}
+		if strings.Contains(content, `'/old path/tmux-agents'`) {
+			t.Fatalf("%s still contains quoted stale binary path:\n%s", agent, content)
+		}
+		if !strings.Contains(content, `'/Users/test user/.local/bin/tmux-agents' hook`) {
+			t.Fatalf("%s missing updated binary path:\n%s", agent, content)
+		}
+	}
+
+	// Reinstall Codex with a clean path and verify exact hook list and no HTML escaping.
+	binC := "/Users/daniel/.local/bin/tmux-agents"
+	codexPath, err := Install("codex", Options{HomeDir: home, Getenv: getenv, Binary: binC})
+	if err != nil {
+		t.Fatalf("Install(codex, binC): %v", err)
+	}
+	codexBytes, err := os.ReadFile(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexContent := string(codexBytes)
+	if strings.Contains(codexContent, `\u0026`) || strings.Contains(codexContent, `\u003e`) || strings.Contains(codexContent, `\u003c`) {
+		t.Fatalf("codex hooks.json should not HTML-escape shell operators:\n%s", codexContent)
+	}
+	if !strings.Contains(codexContent, `&&`) || !strings.Contains(codexContent, `>/dev/null 2>&1`) {
+		t.Fatalf("codex hooks.json lost unescaped shell operators:\n%s", codexContent)
+	}
+	if strings.Count(codexContent, "/Users/daniel/.local/bin/tmux-agents hook codex stop") != 1 {
+		t.Fatalf("expected exactly one updated codex stop hook:\n%s", codexContent)
+	}
+	if !strings.Contains(codexContent, wrapperCmd) {
+		t.Fatalf("custom wrapper command was clobbered:\n%s", codexContent)
+	}
+
+	// Verify Cursor flat hook list has no duplicates after reinstalling with a new binary.
+	cursorPath, err := Install("cursor", Options{HomeDir: home, Getenv: getenv, Binary: binC})
+	if err != nil {
+		t.Fatalf("Install(cursor, binC): %v", err)
+	}
+	cursorBytes, err := os.ReadFile(cursorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cursorDoc struct {
+		Hooks map[string][]map[string]any `json:"hooks"`
+	}
+	if err := json.Unmarshal(cursorBytes, &cursorDoc); err != nil {
+		t.Fatal(err)
+	}
+	for trigger, entries := range cursorDoc.Hooks {
+		if len(entries) != 1 {
+			t.Fatalf("cursor trigger %s has %d entries, want 1: %+v", trigger, len(entries), entries)
+		}
+		got, _ := entries[0]["command"].(string)
+		if !strings.HasPrefix(got, binC+" hook cursor ") {
+			t.Fatalf("cursor trigger %s has unexpected command %q", trigger, got)
+		}
+	}
+}
