@@ -140,6 +140,8 @@ type (
 		procSnap       *proc.Snapshot
 		portsByPID     map[int][]int
 		activePaneID   string
+		activeWindowID string
+		activePaneCwd  string
 		sidebarFocused bool
 	}
 	gitResultMsg struct {
@@ -198,6 +200,10 @@ type Model struct {
 	procSnap         *proc.Snapshot
 	sidebarFocused   bool
 	lastActivePaneID string
+	activePaneID     string
+	activeWindowID   string
+	activePaneCwd    string
+	hasRefreshed     bool
 
 	watcher     *state.Watcher
 	sigCh       chan os.Signal
@@ -240,6 +246,7 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 		StatusFilter:  parseStatusFilter(opts[tmux.OptSidebarFilter]),
 		RepoFilter:    strings.TrimSpace(opts[tmux.OptSidebarRepoFilter]),
 		Focus:         FocusPanes,
+		SelectedIdx:   -1,
 		tabByPane:     map[string]BottomTab{},
 		gitByDir:      map[string]gitinfo.Status{},
 		sessionTitles: map[string]string{},
@@ -357,6 +364,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case refreshResultMsg:
 		prevPaneID := m.selectedPaneID()
+		prevActivePaneID := m.activePaneID
+		prevWindowID := m.activeWindowID
 		m.Groups = msg.groups
 		if msg.procSnap != nil {
 			m.procSnap = msg.procSnap
@@ -365,20 +374,45 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.portsByPID = msg.portsByPID
 		}
 		m.sidebarFocused = msg.sidebarFocused
+		if msg.activeWindowID != "" {
+			m.activeWindowID = msg.activeWindowID
+		}
+		if msg.activePaneID != "" {
+			m.activePaneID = msg.activePaneID
+		}
+		if msg.activePaneCwd != "" || msg.activePaneID != "" || msg.activeWindowID != "" {
+			m.activePaneCwd = msg.activePaneCwd
+		}
 		m.applySessionTitles()
-		if !msg.sidebarFocused && msg.activePaneID != "" {
-			m.lastActivePaneID = msg.activePaneID
-			if !m.selectPaneByID(msg.activePaneID) {
-				m.restoreSelection(prevPaneID)
-			} else if msg.activePaneID != prevPaneID {
-				m.BottomScroll = 0
+		if !msg.sidebarFocused && (msg.activePaneID != "" || msg.activeWindowID != "") {
+			if msg.activePaneID != "" {
+				m.lastActivePaneID = msg.activePaneID
+			}
+			if m.selectPaneByID(msg.activePaneID) {
+				if msg.activePaneID != prevPaneID {
+					m.BottomScroll = 0
+				}
+			} else if msg.activeWindowID != "" && m.selectPaneInWindow(msg.activeWindowID, prevPaneID) {
+				if m.selectedPaneID() != prevPaneID {
+					m.BottomScroll = 0
+				}
+			} else {
+				m.SelectedIdx = -1
+				if prevPaneID != "" || msg.activePaneID != prevActivePaneID || msg.activeWindowID != prevWindowID {
+					m.BottomScroll = 0
+				}
+			}
+		} else if msg.sidebarFocused && m.SelectedIdx < 0 && !m.hasRefreshed {
+			if msg.activeWindowID != "" {
+				m.selectPaneInWindow(msg.activeWindowID, "")
 			}
 		} else {
 			m.restoreSelection(prevPaneID)
 		}
+		m.hasRefreshed = true
 		if m.ActiveTab() == TabGit {
-			if p, ok := m.selectedPane(); ok && p.Cwd != "" {
-				if _, cached := m.gitByDir[p.Cwd]; !cached {
+			if dir, ok := m.bottomGitDir(); ok && dir != "" {
+				if _, cached := m.gitByDir[dir]; !cached {
 					return m, m.cmdPollGit()
 				}
 			}
@@ -398,7 +432,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.gitByDir = map[string]gitinfo.Status{}
 		}
 		m.gitByDir[msg.dir] = msg.status
-		if p, ok := m.selectedPane(); ok && p.Cwd == msg.dir {
+		if dir, ok := m.bottomGitDir(); ok && dir == msg.dir {
 			m.GitStatus = msg.status
 		}
 		if msg.status.IsRepo && msg.needPR {
@@ -410,7 +444,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if st, ok := m.gitByDir[msg.dir]; ok && st.Branch == msg.branch {
 			st.PR = msg.pr
 			m.gitByDir[msg.dir] = st
-			if p, ok := m.selectedPane(); ok && p.Cwd == msg.dir {
+			if dir, ok := m.bottomGitDir(); ok && dir == msg.dir {
 				m.GitStatus = st
 			}
 		}
@@ -525,6 +559,13 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch m.Focus {
 		case FocusFilter:
 			m.Focus = FocusPanes
+			if m.SelectedIdx < 0 && len(m.flatFilteredPanes()) > 0 {
+				m.SelectedIdx = 0
+				m.BottomScroll = 0
+				if m.ActiveTab() == TabGit {
+					return m, m.cmdPollGit()
+				}
+			}
 		case FocusPanes:
 			total := len(m.flatFilteredPanes())
 			if total == 0 || m.SelectedIdx+1 >= total {
@@ -842,11 +883,8 @@ func (m *Model) flatFilteredPanes() []PaneItem {
 
 func (m *Model) selectedPane() (PaneItem, bool) {
 	panes := m.flatFilteredPanes()
-	if len(panes) == 0 {
+	if len(panes) == 0 || m.SelectedIdx < 0 {
 		return PaneItem{}, false
-	}
-	if m.SelectedIdx < 0 {
-		m.SelectedIdx = 0
 	}
 	if m.SelectedIdx >= len(panes) {
 		m.SelectedIdx = len(panes) - 1
@@ -881,10 +919,38 @@ func (m *Model) selectPaneByID(paneID string) bool {
 	return false
 }
 
+func (m *Model) selectPaneInWindow(windowID, preferredPaneID string) bool {
+	if windowID == "" {
+		return false
+	}
+	panes := m.flatFilteredPanes()
+	firstInWindow := -1
+	for i, p := range panes {
+		if p.WindowID != windowID {
+			continue
+		}
+		if preferredPaneID != "" && p.PaneID == preferredPaneID {
+			m.SelectedIdx = i
+			return true
+		}
+		if firstInWindow < 0 {
+			firstInWindow = i
+		}
+	}
+	if firstInWindow >= 0 {
+		m.SelectedIdx = firstInWindow
+		return true
+	}
+	return false
+}
+
 func (m *Model) restoreSelection(prevPaneID string) {
 	panes := m.flatFilteredPanes()
 	if len(panes) == 0 {
-		m.SelectedIdx = 0
+		m.SelectedIdx = -1
+		return
+	}
+	if m.SelectedIdx < 0 {
 		return
 	}
 	if prevPaneID != "" {
@@ -900,25 +966,53 @@ func (m *Model) restoreSelection(prevPaneID string) {
 	}
 }
 
+func (m *Model) noAgentTabKey() string {
+	if m.activeWindowID != "" {
+		return "noagent:" + m.activeWindowID
+	}
+	if m.activePaneID != "" {
+		return "noagent:" + m.activePaneID
+	}
+	return "noagent:"
+}
+
+func (m *Model) bottomGitDir() (string, bool) {
+	if p, ok := m.selectedPane(); ok {
+		return p.Cwd, true
+	}
+	if m.activePaneCwd != "" || m.activePaneID != "" || m.activeWindowID != "" {
+		return m.activePaneCwd, true
+	}
+	return "", false
+}
+
 func (m *Model) ActiveTab() BottomTab {
-	p, ok := m.selectedPane()
-	if !ok {
-		return TabActivity
+	if p, ok := m.selectedPane(); ok {
+		if tab, exists := m.tabByPane[p.PaneID]; exists {
+			return tab
+		}
+		if p.State.Agent != state.AgentUnknown {
+			return TabActivity
+		}
+		return TabGit
 	}
-	if tab, exists := m.tabByPane[p.PaneID]; exists {
+	if tab, exists := m.tabByPane[m.noAgentTabKey()]; exists {
 		return tab
-	}
-	if p.State.Agent != state.AgentUnknown {
-		return TabActivity
 	}
 	return TabGit
 }
 
 func (m *Model) setActiveTab(tab BottomTab) {
+	if m.tabByPane == nil {
+		m.tabByPane = map[string]BottomTab{}
+	}
 	if p, ok := m.selectedPane(); ok {
 		m.tabByPane[p.PaneID] = tab
 		m.BottomScroll = 0
+		return
 	}
+	m.tabByPane[m.noAgentTabKey()] = tab
+	m.BottomScroll = 0
 }
 
 func (m *Model) toggleBottomTab() {
@@ -997,6 +1091,7 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 	prevSnap := m.procSnap
 	prevPorts := m.portsByPID
 	lastActiveID := m.lastActivePaneID
+	selfPaneID := m.SelfPaneID
 
 	return func() tea.Msg {
 		if tc == nil || store == nil {
@@ -1008,6 +1103,16 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 			return nil
 		}
 		stored, _ := store.ReadAllPanes()
+
+		var selfPane *tmux.LivePane
+		if selfPaneID != "" {
+			for i := range livePanes {
+				if livePanes[i].PaneID == selfPaneID {
+					selfPane = &livePanes[i]
+					break
+				}
+			}
+		}
 
 		anyAttached := false
 		for _, lp := range livePanes {
@@ -1025,14 +1130,70 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 
 		sidebarFocused := false
 		activePaneID := ""
-		for _, lp := range livePanes {
-			if !isFocused(lp) {
-				continue
+		activeWindowID := ""
+		activePaneCwd := ""
+		if selfPane != nil {
+			activeWindowID = selfPane.WindowID
+			sidebarFocused = selfPane.PaneActive && selfPane.WindowActive
+			var fallbackID, fallbackCwd string
+			var lastID, lastCwd string
+			for _, lp := range livePanes {
+				if lp.WindowID != selfPane.WindowID || lp.IsSidebar() || lp.Dead {
+					continue
+				}
+				if lp.PaneActive {
+					activePaneID = lp.PaneID
+					activePaneCwd = lp.CurrentPath
+					break
+				}
+				if lp.PaneID == lastActiveID {
+					lastID = lp.PaneID
+					lastCwd = lp.CurrentPath
+				}
+				if fallbackID == "" {
+					fallbackID = lp.PaneID
+					fallbackCwd = lp.CurrentPath
+				}
 			}
-			if lp.IsSidebar() {
-				sidebarFocused = true
-			} else {
-				activePaneID = lp.PaneID
+			if activePaneID == "" {
+				if lastID != "" {
+					activePaneCwd = lastCwd
+					if !sidebarFocused {
+						activePaneID = lastID
+					}
+				} else if fallbackID != "" {
+					activePaneCwd = fallbackCwd
+					if !sidebarFocused {
+						activePaneID = fallbackID
+					}
+				}
+			}
+		} else {
+			for _, lp := range livePanes {
+				if !isFocused(lp) {
+					continue
+				}
+				activeWindowID = lp.WindowID
+				if lp.IsSidebar() {
+					sidebarFocused = true
+				} else {
+					activePaneID = lp.PaneID
+					activePaneCwd = lp.CurrentPath
+				}
+			}
+			if sidebarFocused && activeWindowID != "" {
+				for _, lp := range livePanes {
+					if lp.WindowID != activeWindowID || lp.IsSidebar() || lp.Dead {
+						continue
+					}
+					if lp.PaneID == lastActiveID {
+						activePaneCwd = lp.CurrentPath
+						break
+					}
+					if activePaneCwd == "" {
+						activePaneCwd = lp.CurrentPath
+					}
+				}
 			}
 		}
 
@@ -1150,9 +1311,18 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 			}
 			isWT := repoID.IsWorktree || paneState.Worktree != nil
 
-			isActive := isFocused(lp)
-			if sidebarFocused && lastActiveID != "" {
-				isActive = lp.PaneID == lastActiveID
+			var isActive bool
+			if selfPane != nil {
+				if sidebarFocused {
+					isActive = lastActiveID != "" && lp.PaneID == lastActiveID && lp.WindowID == selfPane.WindowID
+				} else {
+					isActive = lp.PaneID == activePaneID
+				}
+			} else {
+				isActive = isFocused(lp)
+				if sidebarFocused && lastActiveID != "" {
+					isActive = lp.PaneID == lastActiveID
+				}
 			}
 			entries, _ := store.ReadActivity(lp.PaneID)
 			item := PaneItem{
@@ -1197,17 +1367,18 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 			procSnap:       snap,
 			portsByPID:     portsByPID,
 			activePaneID:   activePaneID,
+			activeWindowID: activeWindowID,
+			activePaneCwd:  activePaneCwd,
 			sidebarFocused: sidebarFocused,
 		}
 	}
 }
 
 func (m *Model) cmdPollGit() tea.Cmd {
-	p, ok := m.selectedPane()
-	if !ok || p.Cwd == "" || m.Git == nil {
+	dir, ok := m.bottomGitDir()
+	if !ok || dir == "" || m.Git == nil {
 		return nil
 	}
-	dir := p.Cwd
 	poller := m.Git
 	return func() tea.Msg {
 		st, repoKey, needPR := poller.FetchLocalStatus(context.Background(), dir)
@@ -1227,15 +1398,18 @@ func (m *Model) cmdFetchPR(dir, repoKey, branch string) tea.Cmd {
 }
 
 func (m *Model) currentGitStatus() (gitinfo.Status, bool) {
-	p, ok := m.selectedPane()
+	dir, ok := m.bottomGitDir()
 	if !ok {
 		return gitinfo.Status{}, false
 	}
 	if m.Git == nil {
 		return m.GitStatus, true
 	}
-	if p.Cwd != "" && m.gitByDir != nil {
-		if st, loaded := m.gitByDir[p.Cwd]; loaded {
+	if dir == "" {
+		return gitinfo.Status{IsRepo: false}, true
+	}
+	if m.gitByDir != nil {
+		if st, loaded := m.gitByDir[dir]; loaded {
 			return st, true
 		}
 	}

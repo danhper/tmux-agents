@@ -124,6 +124,7 @@ func (m *Model) renderPaneList(width, height int) ([]string, []paneRowHit) {
 
 	var blocks []renderedPaneBlock
 	flatIdx := 0
+	hasSelection := false
 	selectedStartLine := 0
 	selectedEndLine := 0
 	totalLines := 0
@@ -142,6 +143,7 @@ func (m *Model) renderPaneList(width, height int) ([]string, []paneRowHit) {
 			highlight := selected && m.sidebarFocused
 			lines := m.renderPaneRow(pane, width, highlight)
 			if selected {
+				hasSelection = true
 				selectedStartLine = totalLines
 				selectedEndLine = totalLines + len(lines)
 			}
@@ -152,11 +154,13 @@ func (m *Model) renderPaneList(width, height int) ([]string, []paneRowHit) {
 	}
 
 	// Adjust scroll offset to keep selected pane visible.
-	if selectedStartLine < m.PaneScroll {
-		m.PaneScroll = selectedStartLine
-	}
-	if selectedEndLine > m.PaneScroll+height {
-		m.PaneScroll = selectedEndLine - height
+	if hasSelection {
+		if selectedStartLine < m.PaneScroll {
+			m.PaneScroll = selectedStartLine
+		}
+		if selectedEndLine > m.PaneScroll+height {
+			m.PaneScroll = selectedEndLine - height
+		}
 	}
 	maxScroll := totalLines - height
 	if maxScroll < 0 {

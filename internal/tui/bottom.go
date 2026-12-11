@@ -104,7 +104,7 @@ func (m *Model) renderBottomPanel(width, height int, topOffset int) ([]string, b
 func (m *Model) renderActivityBody(width int) []string {
 	pane, ok := m.selectedPane()
 	if !ok {
-		return []string{centerMuted("No pane selected", width, m.Theme.TextInactive)}
+		return []string{centerMuted("No activity", width, m.Theme.TextInactive)}
 	}
 
 	var lines []string
@@ -191,7 +191,7 @@ func (m *Model) renderActivityBody(width int) []string {
 }
 
 func (m *Model) renderGitBody(width int) []string {
-	if _, ok := m.selectedPane(); !ok {
+	if _, ok := m.bottomGitDir(); !ok {
 		return []string{centerMuted("No pane selected", width, m.Theme.TextInactive)}
 	}
 	st, loaded := m.currentGitStatus()
