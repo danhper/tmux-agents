@@ -191,12 +191,16 @@ func newSetupCmd(streams IO) *cobra.Command {
 
 func newToggleCmd(_ IO) *cobra.Command {
 	var createOnly bool
+	var inherit bool
 	cmd := &cobra.Command{
 		Use:   "toggle [window_id] [pane_path]",
 		Short: "Toggle the sidebar pane in a tmux window",
 		Args:  cobra.MaximumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := tmux.ToggleOptions{CreateOnly: createOnly}
+			opts := tmux.ToggleOptions{
+				CreateOnly: createOnly,
+				Inherit:    inherit,
+			}
 			if len(args) >= 1 {
 				opts.WindowID = args[0]
 			}
@@ -207,6 +211,7 @@ func newToggleCmd(_ IO) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&createOnly, "create-only", false, "Only create the sidebar if absent; never close it")
+	cmd.Flags().BoolVar(&inherit, "inherit", false, "Only create the sidebar if the previous window in the session has one open")
 	return cmd
 }
 

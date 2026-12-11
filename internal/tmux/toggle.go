@@ -11,6 +11,7 @@ import (
 // ToggleOptions controls sidebar creation/toggling behavior.
 type ToggleOptions struct {
 	CreateOnly bool
+	Inherit    bool
 	WindowID   string
 	PanePath   string
 	BinaryPath string
@@ -64,6 +65,10 @@ func (c *Client) Toggle(ctx context.Context, opts ToggleOptions) error {
 		return nil
 	}
 
+	if opts.Inherit && !c.previousWindowHasSidebar(ctx, windowID) {
+		return nil
+	}
+
 	globalOpts := c.GlobalOptions(ctx)
 	position := strings.ToLower(strings.TrimSpace(globalOpts[OptSidebarPosition]))
 	if position == "" {
@@ -109,6 +114,27 @@ func (c *Client) Toggle(ctx context.Context, opts ToggleOptions) error {
 		_, _ = c.Runner.Run(ctx, "select-pane", "-t", activePane)
 	}
 	return nil
+}
+
+func (c *Client) previousWindowHasSidebar(ctx context.Context, windowID string) bool {
+	sessionID, err := c.Runner.Run(ctx, "display-message", "-p", "-t", windowID, "#{session_id}")
+	if err != nil {
+		return false
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return false
+	}
+	rolesOut, err := c.Runner.Run(ctx, "list-panes", "-t", sessionID+":!", "-F", "#{@pane_role}")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(rolesOut, "\n") {
+		if strings.TrimSpace(line) == RoleSidebar {
+			return true
+		}
+	}
+	return false
 }
 
 func sizeArgs(width string) []string {

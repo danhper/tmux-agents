@@ -110,3 +110,39 @@ func TestToggleCreatesAndKillsSidebar(t *testing.T) {
 		t.Fatalf("missing expected calls: split=%v role=%v restore=%v calls=%v", sawSplit, sawRole, sawRestore, r.calls)
 	}
 }
+
+func TestToggleInheritChecksPreviousWindow(t *testing.T) {
+	// Previous window has NO sidebar -> should not split.
+	r := &fakeRunner{responses: map[string]string{
+		"list-panes -t @2":         "%5" + fieldSep + "" + fieldSep + "1",
+		"display-message -p -t @2": "$0",
+		"list-panes -t $0:!":       "\n",
+	}}
+	c := &Client{Runner: r}
+	if err := c.Toggle(context.Background(), ToggleOptions{CreateOnly: true, Inherit: true, WindowID: "@2", BinaryPath: "/bin/tmux-agents"}); err != nil {
+		t.Fatalf("Toggle inherit (absent): %v", err)
+	}
+	for _, call := range r.calls {
+		if call[0] == "split-window" {
+			t.Fatalf("expected no split-window when previous window lacks sidebar, calls=%v", r.calls)
+		}
+	}
+
+	// Previous window HAS sidebar -> should split.
+	r.calls = nil
+	r.responses["list-panes -t $0:!"] = "sidebar\n\n"
+	r.responses["show-options -g"] = "@sidebar_position left\n@sidebar_width 28\n"
+	r.responses["split-window"] = "%10"
+	if err := c.Toggle(context.Background(), ToggleOptions{CreateOnly: true, Inherit: true, WindowID: "@2", BinaryPath: "/bin/tmux-agents"}); err != nil {
+		t.Fatalf("Toggle inherit (present): %v", err)
+	}
+	sawSplit := false
+	for _, call := range r.calls {
+		if call[0] == "split-window" {
+			sawSplit = true
+		}
+	}
+	if !sawSplit {
+		t.Fatalf("expected split-window when previous window has sidebar, calls=%v", r.calls)
+	}
+}
