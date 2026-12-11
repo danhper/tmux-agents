@@ -73,9 +73,14 @@ func TestAgySubagentMCPAndTranscriptTail(t *testing.T) {
 		"rootConversationId": "root-1",
 		"conversationId":     "root-1",
 		"transcriptPath":     tx,
+		"cwd":                "/work/default-proj",
+		"workspacePaths":     []any{"/work/default-proj", "/work/tmux-agents"},
 	})
 	if ev == nil || ev.LastMessage != "fresh reply" {
 		t.Fatalf("expected fresh reply, got %+v", ev)
+	}
+	if len(ev.WorkspacePaths) != 2 || ev.WorkspacePaths[1] != "/work/tmux-agents" {
+		t.Fatalf("expected workspacePaths preserved, got %+v", ev.WorkspacePaths)
 	}
 }
 

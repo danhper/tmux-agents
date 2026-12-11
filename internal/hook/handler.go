@@ -242,9 +242,15 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		return
 	}
 
+	resolvedCwd := ev.Cwd
+	if len(ev.WorkspacePaths) > 1 && env.Tmux != nil {
+		panePath := env.Tmux.PaneCurrentPath(ctx, paneID)
+		resolvedCwd = state.ResolveWorkspaceCwd(panePath, ev.Cwd, ev.WorkspacePaths)
+	}
+
 	var notifyTitle, notifyBody string
 	updated, err := env.Store.UpdatePane(paneID, func(p *state.PaneState) {
-		updateMeta(p, ev, claudeCfgDir)
+		updateMeta(p, ev, resolvedCwd, claudeCfgDir)
 
 		switch ev.Kind {
 		case adapter.EventSessionStart:
@@ -413,12 +419,15 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 	}
 }
 
-func updateMeta(p *state.PaneState, ev *adapter.AgentEvent, claudeCfgDir string) {
+func updateMeta(p *state.PaneState, ev *adapter.AgentEvent, resolvedCwd, claudeCfgDir string) {
 	if ev.Agent != state.AgentUnknown {
 		p.Agent = ev.Agent
 	}
-	if ev.Cwd != "" {
-		p.Cwd = ev.Cwd
+	if resolvedCwd != "" {
+		p.Cwd = resolvedCwd
+	}
+	if len(ev.WorkspacePaths) > 0 {
+		p.WorkspacePaths = append([]string(nil), ev.WorkspacePaths...)
 	}
 	if ev.PermissionMode != state.PermDefault {
 		p.PermissionMode = ev.PermissionMode

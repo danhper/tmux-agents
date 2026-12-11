@@ -1,6 +1,7 @@
 package state
 
 import (
+	"path/filepath"
 	"strings"
 )
 
@@ -158,6 +159,7 @@ type PaneState struct {
 	Status                PaneStatus              `json:"status,omitempty"`
 	Attention             bool                    `json:"attention,omitempty"`
 	Cwd                   string                  `json:"cwd,omitempty"`
+	WorkspacePaths        []string                `json:"workspace_paths,omitempty"`
 	ClaudeConfigDir       string                  `json:"claude_config_dir,omitempty"`
 	BgCmd                 string                  `json:"bg_cmd,omitempty"`
 	PermissionMode        PermissionMode          `json:"permission_mode,omitempty"`
@@ -284,4 +286,53 @@ func ExtractTaskProgress(entries []ActivityEntry) *TaskProgress {
 		return nil
 	}
 	return tp
+}
+
+// ResolveWorkspaceCwd selects the workspace path matching panePath when an agent
+// reports multiple workspaces (e.g. agy attaching a default project workspace ahead
+// of the pane's launch directory). Falls back to hookCwd when no workspace matches.
+func ResolveWorkspaceCwd(panePath, hookCwd string, workspacePaths []string) string {
+	panePath = strings.TrimSpace(panePath)
+	if panePath != "" && len(workspacePaths) > 0 {
+		best := ""
+		bestLen := -1
+		for _, wp := range workspacePaths {
+			wp = strings.TrimSpace(wp)
+			if wp == "" {
+				continue
+			}
+			if isSameOrSubpath(panePath, wp) && len(wp) > bestLen {
+				best = wp
+				bestLen = len(wp)
+			}
+		}
+		if best != "" {
+			return best
+		}
+	}
+	return hookCwd
+}
+
+func isSameOrSubpath(child, parent string) bool {
+	if pathWithin(child, parent) {
+		return true
+	}
+	rc, err1 := filepath.EvalSymlinks(child)
+	rp, err2 := filepath.EvalSymlinks(parent)
+	if err1 == nil && err2 == nil {
+		return pathWithin(rc, rp)
+	}
+	return false
+}
+
+func pathWithin(child, parent string) bool {
+	c := filepath.Clean(child)
+	p := filepath.Clean(parent)
+	if c == p {
+		return true
+	}
+	if p == string(filepath.Separator) {
+		return strings.HasPrefix(c, p)
+	}
+	return strings.HasPrefix(c, p+string(filepath.Separator))
 }

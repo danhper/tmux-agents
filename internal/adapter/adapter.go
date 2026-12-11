@@ -40,6 +40,7 @@ type AgentEvent struct {
 	Kind           EventKind
 	Agent          state.AgentType
 	Cwd            string
+	WorkspacePaths []string
 	PermissionMode state.PermissionMode
 	SessionID      string
 	Source         string
@@ -112,6 +113,25 @@ func jsonStr(m map[string]any, key string) string {
 		return s
 	}
 	return ""
+}
+
+func jsonStrSlice(m map[string]any, key string) []string {
+	if m == nil {
+		return nil
+	}
+	raw, ok := m[key].([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 func jsonInt64(m map[string]any, key string) (int64, bool) {

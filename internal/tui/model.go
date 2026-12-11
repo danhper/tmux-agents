@@ -1028,7 +1028,7 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 				_ = store.WritePane(&paneState)
 			}
 
-			cwd := paneState.Cwd
+			cwd := state.ResolveWorkspaceCwd(lp.CurrentPath, paneState.Cwd, paneState.WorkspacePaths)
 			if cwd == "" {
 				cwd = lp.CurrentPath
 			}

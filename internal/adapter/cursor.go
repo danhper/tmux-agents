@@ -19,10 +19,8 @@ func (Cursor) Registrations() []HookRegistration {
 }
 
 func cursorWorkspaceCwd(input map[string]any) string {
-	if roots, ok := input["workspace_roots"].([]any); ok && len(roots) > 0 {
-		if s, ok := roots[0].(string); ok && s != "" {
-			return s
-		}
+	if roots := jsonStrSlice(input, "workspace_roots"); len(roots) > 0 {
+		return roots[0]
 	}
 	return jsonStr(input, "cwd")
 }
@@ -46,9 +44,10 @@ func normalizeCursorToolName(raw string) string {
 
 func (Cursor) Parse(eventName string, input map[string]any) *AgentEvent {
 	base := AgentEvent{
-		Agent:     state.AgentCursor,
-		Cwd:       cursorWorkspaceCwd(input),
-		SessionID: cursorSessionID(input),
+		Agent:          state.AgentCursor,
+		Cwd:            cursorWorkspaceCwd(input),
+		WorkspacePaths: jsonStrSlice(input, "workspace_roots"),
+		SessionID:      cursorSessionID(input),
 	}
 
 	switch EventKind(eventName) {

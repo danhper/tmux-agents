@@ -37,10 +37,8 @@ func agyCwd(input map[string]any) string {
 	if cwd := jsonStr(input, "cwd"); cwd != "" {
 		return cwd
 	}
-	if paths, ok := input["workspacePaths"].([]any); ok && len(paths) > 0 {
-		if s, ok := paths[0].(string); ok {
-			return s
-		}
+	if paths := jsonStrSlice(input, "workspacePaths"); len(paths) > 0 {
+		return paths[0]
 	}
 	return ""
 }
@@ -127,9 +125,10 @@ func (Agy) Parse(eventName string, input map[string]any) *AgentEvent {
 	}
 
 	base := AgentEvent{
-		Agent:     state.AgentAgy,
-		Cwd:       agyCwd(input),
-		SessionID: agySessionID(input),
+		Agent:          state.AgentAgy,
+		Cwd:            agyCwd(input),
+		WorkspacePaths: jsonStrSlice(input, "workspacePaths"),
+		SessionID:      agySessionID(input),
 	}
 
 	switch kind {

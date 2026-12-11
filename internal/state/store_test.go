@@ -108,3 +108,62 @@ func TestWatcherNotifiesOnWrite(t *testing.T) {
 		t.Fatal("timed out waiting for fsnotify event")
 	}
 }
+
+func TestResolveWorkspaceCwd(t *testing.T) {
+	workspaces := []string{
+		"/work/org/baum-monorepo",
+		"/work/org/tmux-agents",
+	}
+
+	tests := []struct {
+		name       string
+		panePath   string
+		hookCwd    string
+		workspaces []string
+		want       string
+	}{
+		{
+			name:       "matches second workspace by exact pane path",
+			panePath:   "/work/org/tmux-agents",
+			hookCwd:    "/work/org/baum-monorepo",
+			workspaces: workspaces,
+			want:       "/work/org/tmux-agents",
+		},
+		{
+			name:       "matches workspace containing pane subdirectory",
+			panePath:   "/work/org/tmux-agents/internal/tui",
+			hookCwd:    "/work/org/baum-monorepo",
+			workspaces: workspaces,
+			want:       "/work/org/tmux-agents",
+		},
+		{
+			name:       "does not false-match sibling prefix",
+			panePath:   "/work/org/tmux-agents-v2",
+			hookCwd:    "/work/org/baum-monorepo",
+			workspaces: workspaces,
+			want:       "/work/org/baum-monorepo",
+		},
+		{
+			name:       "prefers longest nested workspace",
+			panePath:   "/work/mono/sub/pkg",
+			hookCwd:    "/work/mono",
+			workspaces: []string{"/work/mono", "/work/mono/sub"},
+			want:       "/work/mono/sub",
+		},
+		{
+			name:       "falls back to hookCwd when pane path is parent of workspace",
+			panePath:   "/work",
+			hookCwd:    "/work/org/baum-monorepo",
+			workspaces: workspaces,
+			want:       "/work/org/baum-monorepo",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveWorkspaceCwd(tc.panePath, tc.hookCwd, tc.workspaces); got != tc.want {
+				t.Fatalf("ResolveWorkspaceCwd(%q, %q, %v) = %q, want %q", tc.panePath, tc.hookCwd, tc.workspaces, got, tc.want)
+			}
+		})
+	}
+}

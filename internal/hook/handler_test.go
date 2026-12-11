@@ -9,6 +9,7 @@ import (
 
 	"github.com/danhper/tmux-agents/internal/notify"
 	"github.com/danhper/tmux-agents/internal/state"
+	"github.com/danhper/tmux-agents/internal/tmux"
 )
 
 type fakeNotifier struct {
@@ -124,5 +125,56 @@ func TestTopLevelStringsStreamingFallback(t *testing.T) {
 	_, _ = s.Write([]byte(`{"huge":{"nested":"ignore"},"session_id":"abc-123","cwd":"/work/repo"}`))
 	if s.values["session_id"] != "abc-123" || s.values["cwd"] != "/work/repo" {
 		t.Fatalf("unexpected extracted values: %+v", s.values)
+	}
+}
+
+type stubTmuxRunner struct {
+	panePath string
+}
+
+func (s stubTmuxRunner) Run(_ context.Context, args ...string) (string, error) {
+	if len(args) >= 4 && args[0] == "display-message" && args[len(args)-1] == "#{pane_current_path}" {
+		return s.panePath, nil
+	}
+	return "", nil
+}
+
+func TestAgyMultiWorkspacePrefersPaneCurrentPath(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = Run(context.Background(), Env{
+		Store:        store,
+		Tmux:         &tmux.Client{Runner: stubTmuxRunner{panePath: "/work/tmux-agents"}},
+		NotifyConfig: &notify.Config{Enabled: false},
+		Getenv: func(k string) string {
+			if k == "TMUX_PANE" {
+				return "%0"
+			}
+			return ""
+		},
+		Stdin: strings.NewReader(`{
+			"conversationId": "conv-1",
+			"cwd": "/work/baum-monorepo",
+			"workspacePaths": ["/work/baum-monorepo", "/work/tmux-agents"],
+			"lastUserInput": "check highlight",
+			"invocationNum": 0
+		}`),
+		Stdout: &out,
+	}, "agy", "user-prompt-submit")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	ps, err := store.ReadPane("%0")
+	if err != nil || ps == nil {
+		t.Fatalf("ReadPane: err=%v ps=%v", err, ps)
+	}
+	if ps.Cwd != "/work/tmux-agents" {
+		t.Fatalf("ps.Cwd = %q, want /work/tmux-agents", ps.Cwd)
+	}
+	if len(ps.WorkspacePaths) != 2 || ps.WorkspacePaths[1] != "/work/tmux-agents" {
+		t.Fatalf("ps.WorkspacePaths = %v, want both workspaces", ps.WorkspacePaths)
 	}
 }

@@ -227,6 +227,18 @@ func (c *Client) switchClient(ctx context.Context, sessionName string) error {
 	return err
 }
 
+// PaneCurrentPath returns #{pane_current_path} for the given pane ID.
+func (c *Client) PaneCurrentPath(ctx context.Context, paneID string) string {
+	if c == nil || c.Runner == nil || paneID == "" {
+		return ""
+	}
+	out, err := c.Runner.Run(ctx, "display-message", "-p", "-t", paneID, "#{pane_current_path}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
 // CurrentWindowAndPane returns the window ID and active pane ID for the current tmux context.
 func (c *Client) CurrentWindowAndPane(ctx context.Context, paneID string) (windowID string, active bool) {
 	args := []string{"display-message", "-p"}
