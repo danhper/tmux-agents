@@ -276,7 +276,7 @@ func installCodex(home string, getenv func(string) string, bin string) (string, 
 		features = map[string]any{}
 		tomlDoc["features"] = features
 	}
-	if features["codex_hooks"] != true {
+	if features["codex_hooks"] != true && features["hooks"] != true {
 		features["codex_hooks"] = true
 		encoded, err := toml.Marshal(tomlDoc)
 		if err != nil {
