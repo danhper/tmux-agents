@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/danhper/tmux-agents/internal/state"
 )
+
+var agyConvIDRe = regexp.MustCompile(`"conversationId"\s*:\s*"([^"]+)"`)
 
 const agyTranscriptTailBytes = 256 * 1024
 
@@ -120,8 +123,29 @@ func normalizeAgyToolInput(toolName string, input map[string]any) map[string]any
 func (Agy) Parse(eventName string, input map[string]any) *AgentEvent {
 	kind := EventKind(eventName)
 	subagent := agyIsSubagent(input)
-	if kind != EventActivityLog && subagent {
-		return nil
+	convID := jsonStr(input, "conversationId")
+
+	if subagent && kind != EventActivityLog {
+		switch kind {
+		case EventSessionStart, EventUserPromptSubmit:
+			return &AgentEvent{
+				Kind:      EventSubagentStart,
+				Agent:     state.AgentAgy,
+				SessionID: agySessionID(input),
+				AgentID:   convID,
+				AgentType: "subagent",
+			}
+		case EventStop:
+			return &AgentEvent{
+				Kind:      EventSubagentStop,
+				Agent:     state.AgentAgy,
+				SessionID: agySessionID(input),
+				AgentID:   convID,
+				AgentType: "subagent",
+			}
+		default:
+			return nil
+		}
 	}
 
 	base := AgentEvent{
@@ -181,7 +205,7 @@ func (Agy) Parse(eventName string, input map[string]any) *AgentEvent {
 		if errMsg := jsonStr(input, "error"); errMsg != "" {
 			resp["error"] = errMsg
 		}
-		return &AgentEvent{
+		ev := &AgentEvent{
 			Kind:         EventActivityLog,
 			Agent:        state.AgentAgy,
 			SessionID:    agySessionID(input),
@@ -190,9 +214,33 @@ func (Agy) Parse(eventName string, input map[string]any) *AgentEvent {
 			ToolResponse: resp,
 			FromSubagent: subagent,
 		}
+		if subagent {
+			ev.AgentID = convID
+			ev.AgentType = "subagent"
+		} else if rawName == "invoke_subagent" {
+			if spawnedID := extractAgySpawnedConvID(resp["result"]); spawnedID != "" {
+				ev.AgentID = spawnedID
+				ev.AgentType = firstNonEmpty(jsonStr(rawArgs, "Role"), jsonStr(rawArgs, "TypeName"), "subagent")
+			}
+		}
+		return ev
 	default:
 		return nil
 	}
+}
+
+func extractAgySpawnedConvID(result any) string {
+	switch v := result.(type) {
+	case string:
+		if m := agyConvIDRe.FindStringSubmatch(v); len(m) == 2 {
+			return m[1]
+		}
+	case map[string]any:
+		if id := jsonStr(v, "conversationId"); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 func firstNonNil(vals ...any) any {

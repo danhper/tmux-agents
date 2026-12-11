@@ -29,13 +29,33 @@ func TestAllRegistrationsParseWithoutDrift(t *testing.T) {
 
 func TestAgySubagentMCPAndTranscriptTail(t *testing.T) {
 	a := Agy{}
-	// Subagent lifecycle event dropped.
-	ev := a.Parse("stop", map[string]any{
+	// Subagent lifecycle events map to SubagentStart / SubagentStop (not parent lifecycle).
+	ev := a.Parse("user-prompt-submit", map[string]any{
 		"rootConversationId": "root-1",
 		"conversationId":     "child-2",
 	})
-	if ev != nil {
-		t.Fatalf("expected subagent stop dropped, got %+v", ev)
+	if ev == nil || ev.Kind != EventSubagentStart || ev.AgentID != "child-2" {
+		t.Fatalf("expected subagent start, got %+v", ev)
+	}
+	ev = a.Parse("stop", map[string]any{
+		"rootConversationId": "root-1",
+		"conversationId":     "child-2",
+	})
+	if ev == nil || ev.Kind != EventSubagentStop || ev.AgentID != "child-2" {
+		t.Fatalf("expected subagent stop, got %+v", ev)
+	}
+	// Parent invoke_subagent PostToolUse extracts spawned conversationId + Role.
+	ev = a.Parse("activity-log", map[string]any{
+		"rootConversationId": "root-1",
+		"conversationId":     "root-1",
+		"result":             "Created the following subagent:\n{\"conversationId\": \"child-9\"}\n",
+		"toolCall": map[string]any{
+			"name": "invoke_subagent",
+			"args": map[string]any{"Role": "Desktop Auditor", "TypeName": "research"},
+		},
+	})
+	if ev == nil || ev.FromSubagent || ev.AgentID != "child-9" || ev.AgentType != "Desktop Auditor" {
+		t.Fatalf("expected spawned subagent metadata from invoke_subagent, got %+v", ev)
 	}
 	// Subagent tool call kept with FromSubagent=true and MCP tool normalized (real agy toolCall envelope).
 	ev = a.Parse("activity-log", map[string]any{

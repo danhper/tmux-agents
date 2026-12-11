@@ -169,6 +169,7 @@ type PaneState struct {
 	SessionID             string                  `json:"session_id,omitempty"`
 	CodexDaemon           bool                    `json:"codex_daemon,omitempty"`
 	StartedAt             int64                   `json:"started_at,omitempty"`
+	ParentRunning         bool                    `json:"parent_running,omitempty"`
 	Subagents             []Subagent              `json:"subagents,omitempty"`
 	WaitReason            string                  `json:"wait_reason,omitempty"`
 	Worktree              *WorktreeMeta           `json:"worktree,omitempty"`

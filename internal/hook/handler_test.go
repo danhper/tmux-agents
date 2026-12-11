@@ -80,8 +80,9 @@ func TestClaudeLifecycleSubagentProtectionAndRCFilter(t *testing.T) {
 		t.Fatalf("expected parent preserved while subagent active, got %+v", ps)
 	}
 
-	// Stop clears subagents, stores full LatestResponse & compact preview, and notifies.
+	// Subagent stops, then parent Stop flips pane to idle, stores LatestResponse, and notifies.
 	now += 10
+	run(baseEnv, "claude", "subagent-stop", `{"agent_type":"research","agent_id":"abcd1234"}`)
 	run(baseEnv, "claude", "stop", `{"cwd":"/repo","session_id":"s1","last_assistant_message":"All tests pass now."}`)
 	ps, _ = store.ReadPane("%5")
 	if ps.Status != state.StatusIdle || len(ps.Subagents) != 0 || ps.PromptSource != "response" || ps.LatestResponse != "All tests pass now." {
@@ -89,6 +90,74 @@ func TestClaudeLifecycleSubagentProtectionAndRCFilter(t *testing.T) {
 	}
 	if len(notif.sent) != 1 {
 		t.Fatalf("expected 1 desktop notification, got %v", notif.sent)
+	}
+}
+
+func TestAgyBackgroundSubagentsKeepPaneRunningAcrossParentStop(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	notif := &fakeNotifier{}
+	cfg := notify.ConfigFromOptions(map[string]string{
+		"@sidebar_notifications":        "on",
+		"@sidebar_notifications_events": "all",
+	})
+	now := int64(3000)
+	envMap := map[string]string{"TMUX_PANE": "%13"}
+
+	run := func(ev, body string) {
+		t.Helper()
+		var out bytes.Buffer
+		if err := Run(context.Background(), Env{
+			Store:        store,
+			Notifier:     notif,
+			NotifyConfig: &cfg,
+			Getenv:       func(k string) string { return envMap[k] },
+			Now:          func() time.Time { return time.Unix(now, 0) },
+			Stdin:        strings.NewReader(body),
+			Stdout:       &out,
+		}, "agy", ev); err != nil {
+			t.Fatalf("Run(agy, %s): %v", ev, err)
+		}
+	}
+
+	// 1. Parent starts turn and spawns a background subagent.
+	run("user-prompt-submit", `{"rootConversationId":"root-1","conversationId":"root-1","cwd":"/repo","invocationNum":0,"lastUserInput":"audit code"}`)
+	run("activity-log", `{"rootConversationId":"root-1","conversationId":"root-1","result":"Created the following subagent:\n{\"conversationId\":\"sub-1\"}","toolCall":{"name":"invoke_subagent","args":{"Role":"Desktop Auditor","TypeName":"research"}}}`)
+
+	// 2. Parent ends its turn while subagent is still running.
+	now += 5
+	run("stop", `{"rootConversationId":"root-1","conversationId":"root-1","cwd":"/repo"}`)
+	ps, _ := store.ReadPane("%13")
+	if ps.Status != state.StatusRunning || len(ps.Subagents) != 1 || ps.Subagents[0].Type != "Desktop Auditor" {
+		t.Fatalf("expected pane still running with Desktop Auditor subagent, got %+v", ps)
+	}
+	if len(notif.sent) != 0 {
+		t.Fatalf("expected no premature finish notification while subagent active, got %v", notif.sent)
+	}
+
+	// 3. Subagent runs a tool (preserves Role name) and then finishes.
+	now += 10
+	run("activity-log", `{"rootConversationId":"root-1","conversationId":"sub-1","toolCall":{"name":"read_file","args":{"Path":"/repo/a.go"}}}`)
+	ps, _ = store.ReadPane("%13")
+	if ps.Status != state.StatusRunning || len(ps.Subagents) != 1 || ps.Subagents[0].Type != "Desktop Auditor" {
+		t.Fatalf("expected subagent role preserved during tool call, got %+v", ps)
+	}
+
+	now += 10
+	run("stop", `{"rootConversationId":"root-1","conversationId":"sub-1"}`)
+	ps, _ = store.ReadPane("%13")
+	if ps.Status != state.StatusIdle || len(ps.Subagents) != 0 {
+		t.Fatalf("expected pane idle once last subagent stopped and parent inactive, got %+v", ps)
+	}
+
+	// 4. An already-idle pane receiving a FromSubagent tool call (e.g. subagent started earlier) flips back to running.
+	now += 5
+	run("activity-log", `{"rootConversationId":"root-1","conversationId":"sub-2","toolCall":{"name":"grep_search","args":{"Query":"foo"}}}`)
+	ps, _ = store.ReadPane("%13")
+	if ps.Status != state.StatusRunning || len(ps.Subagents) != 1 || ps.Subagents[0].ID != "sub-2" {
+		t.Fatalf("expected pane flipped to running on late subagent tool call, got %+v", ps)
 	}
 }
 

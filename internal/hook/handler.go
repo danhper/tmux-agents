@@ -216,13 +216,31 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			TaskSubject:  lbl.TaskSubject,
 			TaskStatus:   lbl.TaskStatus,
 		})
-		// Subagent tool calls are logged without touching parent pane status/mode/bg_cmd.
+		// Subagent tool calls log activity and keep the pane marked running while subagents work,
+		// without touching parent PermissionMode or BgCmd.
 		if ev.FromSubagent {
+			_, _ = env.Store.UpdatePane(paneID, func(p *state.PaneState) {
+				if p.Agent == state.AgentUnknown && ev.Agent != state.AgentUnknown {
+					p.Agent = ev.Agent
+				}
+				if ev.AgentID != "" {
+					upsertSubagent(p, ev.AgentID, ev.AgentType, now)
+				} else if p.Status == "" || p.Status == state.StatusIdle {
+					p.Status = state.StatusRunning
+					if p.StartedAt == 0 {
+						p.StartedAt = now
+					}
+				}
+			})
 			return
 		}
-		// Handle plan mode switches and background shell hints.
-		if ev.ToolName == "EnterPlanMode" || ev.ToolName == "ExitPlanMode" || lbl.BgCmd != "" {
+		// Handle spawned subagents (e.g. agy invoke_subagent), plan mode switches, and background shells.
+		spawnedSubagent := ev.AgentID != "" && ev.AgentType != ""
+		if spawnedSubagent || ev.ToolName == "EnterPlanMode" || ev.ToolName == "ExitPlanMode" || lbl.BgCmd != "" {
 			_, _ = env.Store.UpdatePane(paneID, func(p *state.PaneState) {
+				if spawnedSubagent {
+					upsertSubagent(p, ev.AgentID, ev.AgentType, now)
+				}
 				switch ev.ToolName {
 				case "EnterPlanMode":
 					p.PermissionMode = state.PermPlan
@@ -250,7 +268,11 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 
 	var notifyTitle, notifyBody string
 	updated, err := env.Store.UpdatePane(paneID, func(p *state.PaneState) {
-		updateMeta(p, ev, resolvedCwd, claudeCfgDir)
+		if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop {
+			updateMeta(p, ev, resolvedCwd, claudeCfgDir)
+		} else if p.Agent == state.AgentUnknown && ev.Agent != state.AgentUnknown {
+			p.Agent = ev.Agent
+		}
 
 		switch ev.Kind {
 		case adapter.EventSessionStart:
@@ -260,6 +282,8 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			p.Attention = false
 			p.WaitReason = ""
 			if ev.Source == "startup" || ev.Source == "clear" {
+				p.ParentRunning = false
+				p.Subagents = nil
 				p.Prompt = ""
 				p.PromptSource = ""
 				p.LatestResponse = ""
@@ -269,10 +293,13 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			}
 
 		case adapter.EventUserPromptSubmit:
+			p.ParentRunning = true
 			p.Status = state.StatusRunning
 			p.Attention = false
 			p.WaitReason = ""
-			p.StartedAt = now
+			if p.StartedAt == 0 {
+				p.StartedAt = now
+			}
 			p.LatestResponse = ""
 			p.NotificationRunID = fmt.Sprintf("%d", now)
 			if strings.TrimSpace(ev.Prompt) != "" {
@@ -298,15 +325,9 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			}
 
 		case adapter.EventStop:
-			p.Status = state.StatusIdle
+			p.ParentRunning = false
 			p.Attention = false
 			p.WaitReason = ""
-			p.StartedAt = 0
-			p.Subagents = nil
-			if p.PendingWorktreeRemove {
-				p.Worktree = nil
-				p.PendingWorktreeRemove = false
-			}
 			msg := strings.TrimSpace(ev.LastMessage)
 			if msg != "" {
 				p.LatestResponse = msg
@@ -317,6 +338,20 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 				p.Prompt = ""
 				p.PromptSource = ""
 				p.LatestResponse = ""
+			}
+			if len(p.Subagents) > 0 {
+				// Background subagents are still working; keep pane marked running.
+				p.Status = state.StatusRunning
+				if p.StartedAt == 0 {
+					p.StartedAt = now
+				}
+				return
+			}
+			p.Status = state.StatusIdle
+			p.StartedAt = 0
+			if p.PendingWorktreeRemove {
+				p.Worktree = nil
+				p.PendingWorktreeRemove = false
 			}
 			fp := p.SessionID + ":" + p.NotificationRunID
 			if notify.ShouldNotify(notifyCfg, p, "stop", fp, now) {
@@ -329,6 +364,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			}
 
 		case adapter.EventStopFailure:
+			p.ParentRunning = false
 			p.Status = state.StatusError
 			p.Attention = true
 			p.StartedAt = 0
@@ -355,20 +391,8 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			// updateMeta already updated Cwd and Worktree.
 
 		case adapter.EventSubagentStart:
-			if ev.AgentType != "" {
-				exists := false
-				for _, sa := range p.Subagents {
-					if ev.AgentID != "" && sa.ID == ev.AgentID {
-						exists = true
-						break
-					}
-				}
-				if !exists {
-					p.Subagents = append(p.Subagents, state.Subagent{
-						ID:   ev.AgentID,
-						Type: ev.AgentType,
-					})
-				}
+			if ev.AgentType != "" || ev.AgentID != "" {
+				upsertSubagent(p, ev.AgentID, ev.AgentType, now)
 			}
 
 		case adapter.EventSubagentStop:
@@ -384,9 +408,15 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 				}
 				p.Subagents = next
 			}
-			if len(p.Subagents) == 0 && p.PendingWorktreeRemove {
-				p.Worktree = nil
-				p.PendingWorktreeRemove = false
+			if len(p.Subagents) == 0 {
+				if p.PendingWorktreeRemove {
+					p.Worktree = nil
+					p.PendingWorktreeRemove = false
+				}
+				if !p.ParentRunning && p.Status == state.StatusRunning {
+					p.Status = state.StatusIdle
+					p.StartedAt = 0
+				}
 			}
 
 		case adapter.EventTaskCompleted:
@@ -416,6 +446,34 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 
 	if err == nil && updated != nil && notifyTitle != "" && env.Notifier != nil {
 		_ = env.Notifier.Send(ctx, notifyTitle, notifyBody)
+	}
+}
+
+func upsertSubagent(p *state.PaneState, id, agentType string, now int64) {
+	if agentType == "" {
+		agentType = "subagent"
+	}
+	found := false
+	for i := range p.Subagents {
+		if id != "" && p.Subagents[i].ID == id {
+			if (p.Subagents[i].Type == "" || p.Subagents[i].Type == "subagent") && agentType != "subagent" {
+				p.Subagents[i].Type = agentType
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		p.Subagents = append(p.Subagents, state.Subagent{
+			ID:   id,
+			Type: agentType,
+		})
+	}
+	if p.Status == "" || p.Status == state.StatusIdle || p.Status == state.StatusBackground {
+		p.Status = state.StatusRunning
+	}
+	if p.StartedAt == 0 {
+		p.StartedAt = now
 	}
 }
 
