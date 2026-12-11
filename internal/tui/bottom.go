@@ -24,7 +24,7 @@ func (m *Model) renderBottomPanel(width, height int, topOffset int) ([]string, b
 		return nil, bottomTabHits{}
 	}
 	borderColor := m.Theme.BorderInactive
-	if m.Focus == FocusBottom {
+	if m.Focus == FocusBottom && m.sidebarFocused {
 		borderColor = m.Theme.Accent
 	}
 	borderStyle := lipgloss.NewStyle().Foreground(borderColor)

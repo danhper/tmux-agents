@@ -449,6 +449,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	m.sidebarFocused = true
 	k := msg.String()
 	if k == "ctrl+c" || k == "q" {
 		return m, tea.Quit
@@ -571,6 +572,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.Focus == FocusPanes {
 			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
 				m.lastActivePaneID = p.PaneID
+				m.sidebarFocused = false
 				_ = m.Tmux.FocusPane(context.Background(), p.SessionName, p.WindowID, p.PaneID)
 				return m, m.cmdRefresh(false)
 			}
@@ -584,6 +586,7 @@ func (m *Model) handleMouseClick(ev tea.Mouse) (tea.Model, tea.Cmd) {
 	if ev.Button != tea.MouseLeft {
 		return m, nil
 	}
+	m.sidebarFocused = true
 	now := m.Now()
 
 	// Popup click handling.
@@ -654,6 +657,7 @@ func (m *Model) handleMouseClick(ev tea.Mouse) (tea.Model, tea.Cmd) {
 			var cmds []tea.Cmd
 			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
 				m.lastActivePaneID = p.PaneID
+				m.sidebarFocused = false
 				_ = m.Tmux.FocusPane(context.Background(), p.SessionName, p.WindowID, p.PaneID)
 				cmds = append(cmds, m.cmdRefresh(false))
 			}

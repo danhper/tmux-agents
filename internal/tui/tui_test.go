@@ -250,3 +250,37 @@ func TestSelectedPaneRowContinuousBackground(t *testing.T) {
 		t.Fatalf("expected default SelectionBg (236) in line1, got %q", line1)
 	}
 }
+
+func TestSelectionBackgroundHiddenWhenSidebarUnfocused(t *testing.T) {
+	groups := []RepoGroup{
+		{
+			Key:  "/work/repo",
+			Name: "repo",
+			Panes: []PaneItem{
+				{
+					PaneID:       "%1",
+					Active:       true,
+					RepoName:     "repo",
+					SessionTitle: "Active session",
+					State:        state.PaneState{Agent: state.AgentAgy, Status: state.StatusIdle},
+				},
+			},
+		},
+	}
+	m := makeTestModel(32, 14, groups)
+
+	m.sidebarFocused = false
+	unfocused := m.RenderString()
+	if strings.Contains(unfocused, "48;5;236") {
+		t.Fatalf("expected no selection background when sidebar unfocused, got:\n%q", unfocused)
+	}
+	if !strings.Contains(ansi.Strip(unfocused), "┃") {
+		t.Fatalf("expected active pane indicator ┃ when sidebar unfocused")
+	}
+
+	m.sidebarFocused = true
+	focused := m.RenderString()
+	if !strings.Contains(focused, "48;5;236") {
+		t.Fatalf("expected selection background when sidebar focused, got:\n%q", focused)
+	}
+}

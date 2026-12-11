@@ -57,7 +57,7 @@ func (m *Model) renderFilterBar(width int) (string, []filterHit) {
 		style := inactiveStyle
 		if active {
 			style = it.col.Bold(true)
-			if m.Focus == FocusFilter {
+			if m.Focus == FocusFilter && m.sidebarFocused {
 				style = style.Background(m.Theme.SelectionBg)
 			}
 		} else if it.count > 0 {
@@ -142,7 +142,8 @@ func (m *Model) renderPaneList(width, height int) ([]string, []paneRowHit) {
 
 		for _, pane := range grp.Panes {
 			selected := flatIdx == m.SelectedIdx
-			lines := m.renderPaneRow(pane, width, selected)
+			highlight := selected && m.sidebarFocused
+			lines := m.renderPaneRow(pane, width, highlight)
 			if selected {
 				selectedStartLine = totalLines
 				selectedEndLine = totalLines + len(lines)
