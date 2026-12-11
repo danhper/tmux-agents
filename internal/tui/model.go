@@ -13,10 +13,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	sessions "github.com/baum-ai/agentsessions/titles"
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/proc"
-	sessions "github.com/baum-ai/agentsessions/titles"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/theme"
 	"github.com/danhper/tmux-agents/internal/tmux"
