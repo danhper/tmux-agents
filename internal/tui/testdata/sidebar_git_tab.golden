@@ -1,0 +1,20 @@
+ ≡1  ●0  ◎0  ◐1  ○0  ✕0         
+                             — ▾
+baum                            
+┃ ◐ codex                       
+    feat/sidebar                
+    Approval needed             
+                                
+                                
+                                
+                                
+                                
+╭ Activity │ Git ──────────────╮
+│feat/sidebar ↑2↓1 #42         │
+│+120 -14 3 files              │
+│                              │
+│Staged (1)                    │
+│ M internal/tui/model.go      │
+│                              │
+│Unstaged (1)                  │
+╰──────────────────────────────╯

@@ -1,0 +1,266 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime/debug"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/spf13/cobra"
+
+	"github.com/danhper/tmux-agents/internal/hook"
+	"github.com/danhper/tmux-agents/internal/notify"
+	"github.com/danhper/tmux-agents/internal/setup"
+	"github.com/danhper/tmux-agents/internal/state"
+	"github.com/danhper/tmux-agents/internal/tmux"
+	"github.com/danhper/tmux-agents/internal/tui"
+)
+
+// Version is set via -ldflags "-X github.com/danhper/tmux-agents/internal/cli.Version=..."
+var Version = ""
+
+// ResolvedVersion returns the build version, falling back to Go build info.
+func ResolvedVersion() string {
+	if Version != "" {
+		return Version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "0.1.0-dev"
+}
+
+// IO holds streams used by CLI commands (overridable in unit tests).
+type IO struct {
+	In     io.Reader
+	Out    io.Writer
+	ErrOut io.Writer
+	Getenv func(string) string
+}
+
+// NewRootCmd constructs the root cobra command.
+func NewRootCmd(streams IO) *cobra.Command {
+	if streams.In == nil {
+		streams.In = os.Stdin
+	}
+	if streams.Out == nil {
+		streams.Out = os.Stdout
+	}
+	if streams.ErrOut == nil {
+		streams.ErrOut = os.Stderr
+	}
+	if streams.Getenv == nil {
+		streams.Getenv = os.Getenv
+	}
+
+	root := &cobra.Command{
+		Use:           "tmux-agents",
+		Short:         "Tmux sidebar TUI monitoring AI coding agents in real-time",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Version:       ResolvedVersion(),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runTUI(streams)
+		},
+	}
+	root.SetIn(streams.In)
+	root.SetOut(streams.Out)
+	root.SetErr(streams.ErrOut)
+
+	root.AddCommand(
+		newVersionCmd(streams),
+		newHookCmd(streams),
+		newSetupCmd(streams),
+		newToggleCmd(streams),
+		newToggleAllCmd(streams),
+		newAutoCloseCmd(),
+		newSetStatusCmd(streams),
+	)
+	return root
+}
+
+// Execute runs the CLI and exits with an appropriate status code.
+func Execute() int {
+	cmd := NewRootCmd(IO{})
+	if err := cmd.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func runTUI(streams IO) error {
+	paneID := strings.TrimSpace(streams.Getenv("TMUX_PANE"))
+	if paneID == "" {
+		return errors.New("tmux-agents TUI must be run inside tmux ($TMUX_PANE is unset)")
+	}
+	store, err := state.Open(state.DefaultDir(streams.Getenv))
+	if err != nil {
+		return err
+	}
+	tc := tmux.NewClient()
+	model := tui.NewModel(store, tc, paneID, ResolvedVersion())
+	defer model.Close()
+
+	prog := tea.NewProgram(model)
+	_, err = prog.Run()
+	return err
+}
+
+func newVersionCmd(streams IO) *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print version information",
+		Run: func(_ *cobra.Command, _ []string) {
+			fmt.Fprintln(streams.Out, ResolvedVersion())
+		},
+	}
+}
+
+func newHookCmd(streams IO) *cobra.Command {
+	return &cobra.Command{
+		Use:   "hook <agent> <event>",
+		Short: "Process a coding agent hook payload from stdin",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return hook.Run(cmd.Context(), hook.Env{
+				Tmux:     tmux.NewClient(),
+				Notifier: notify.OSSender{},
+				Getenv:   streams.Getenv,
+				Stdin:    streams.In,
+				Stdout:   streams.Out,
+			}, args[0], args[1])
+		},
+	}
+}
+
+func newSetupCmd(streams IO) *cobra.Command {
+	var installFlag bool
+	var binaryFlag string
+
+	cmd := &cobra.Command{
+		Use:   "setup [claude|codex|cursor|agy|opencode|codex-daemon]",
+		Short: "Print or install hook configuration for supported agents",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			opts := setup.Options{
+				Getenv: streams.Getenv,
+				Binary: binaryFlag,
+			}
+			if len(args) == 0 {
+				data, err := setup.Manifest(opts)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(streams.Out, string(data))
+				return nil
+			}
+			target := strings.ToLower(strings.TrimSpace(args[0]))
+			if target == "codex-daemon" {
+				path, err := setup.SetupCodexDaemon(opts)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(streams.Out, "Enabled Codex daemon pane mapping in %s. Restart Codex clients to apply it.\n", path)
+				return nil
+			}
+			if installFlag {
+				path, err := setup.Install(target, opts)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(streams.Out, "Installed %s hooks into %s\n", target, path)
+				return nil
+			}
+			data, err := setup.Snippet(target, opts)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(streams.Out, string(data))
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&installFlag, "install", false, "Merge hooks directly into the agent's config file (creates .bak backup)")
+	cmd.Flags().StringVar(&binaryFlag, "binary", "", "Binary path/command to write into hook entries (default: tmux-agents)")
+	return cmd
+}
+
+func newToggleCmd(_ IO) *cobra.Command {
+	var createOnly bool
+	cmd := &cobra.Command{
+		Use:   "toggle [window_id] [pane_path]",
+		Short: "Toggle the sidebar pane in a tmux window",
+		Args:  cobra.MaximumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			opts := tmux.ToggleOptions{CreateOnly: createOnly}
+			if len(args) >= 1 {
+				opts.WindowID = args[0]
+			}
+			if len(args) >= 2 {
+				opts.PanePath = args[1]
+			}
+			return tmux.NewClient().Toggle(cmd.Context(), opts)
+		},
+	}
+	cmd.Flags().BoolVar(&createOnly, "create-only", false, "Only create the sidebar if absent; never close it")
+	return cmd
+}
+
+func newToggleAllCmd(_ IO) *cobra.Command {
+	return &cobra.Command{
+		Use:   "toggle-all",
+		Short: "Toggle the sidebar across all tmux windows",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return tmux.NewClient().ToggleAll(cmd.Context(), "")
+		},
+	}
+}
+
+func newAutoCloseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "auto-close <window_id>",
+		Short: "Close a window if only sidebar panes remain (called from pane-exited hook)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return tmux.NewClient().AutoClose(cmd.Context(), args[0])
+		},
+	}
+}
+
+func newSetStatusCmd(streams IO) *cobra.Command {
+	return &cobra.Command{
+		Use:   "set-status <running|background|waiting|idle|error|clear>",
+		Short: "Manually set or clear status for the current tmux pane",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			paneID := strings.TrimSpace(streams.Getenv("TMUX_PANE"))
+			if paneID == "" {
+				return errors.New("$TMUX_PANE is unset")
+			}
+			store, err := state.Open(state.DefaultDir(streams.Getenv))
+			if err != nil {
+				return err
+			}
+			st := strings.ToLower(strings.TrimSpace(args[0]))
+			if st == "clear" {
+				return store.DeletePane(paneID)
+			}
+			_, err = store.UpdatePane(paneID, func(p *state.PaneState) {
+				p.Status = state.PaneStatus(st)
+				if p.Status == state.StatusRunning || p.Status == state.StatusIdle {
+					p.Attention = false
+					p.WaitReason = ""
+				}
+			})
+			return err
+		},
+	}
+}
+
+// Keep context import used cleanly for future subcommands.
+var _ = context.Background

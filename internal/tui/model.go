@@ -1,0 +1,1145 @@
+package tui
+
+import (
+	"context"
+	"os"
+	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/danhper/tmux-agents/internal/codexdaemon"
+	"github.com/danhper/tmux-agents/internal/gitinfo"
+	"github.com/danhper/tmux-agents/internal/proc"
+	"github.com/danhper/tmux-agents/internal/sessions"
+	"github.com/danhper/tmux-agents/internal/state"
+	"github.com/danhper/tmux-agents/internal/theme"
+	"github.com/danhper/tmux-agents/internal/tmux"
+)
+
+// StatusFilter filters displayed agent panes by operational state.
+type StatusFilter int
+
+const (
+	FilterAll StatusFilter = iota
+	FilterRunning
+	FilterBackground
+	FilterWaiting
+	FilterIdle
+	FilterError
+)
+
+func (f StatusFilter) String() string {
+	switch f {
+	case FilterRunning:
+		return "running"
+	case FilterBackground:
+		return "background"
+	case FilterWaiting:
+		return "waiting"
+	case FilterIdle:
+		return "idle"
+	case FilterError:
+		return "error"
+	default:
+		return "all"
+	}
+}
+
+func parseStatusFilter(s string) StatusFilter {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "running":
+		return FilterRunning
+	case "background":
+		return FilterBackground
+	case "waiting":
+		return FilterWaiting
+	case "idle":
+		return FilterIdle
+	case "error":
+		return FilterError
+	default:
+		return FilterAll
+	}
+}
+
+// Focus identifies which region currently receives navigation keys.
+type Focus int
+
+const (
+	FocusPanes Focus = iota
+	FocusFilter
+	FocusBottom
+)
+
+// BottomTab selects between Activity and Git panels.
+type BottomTab int
+
+const (
+	TabActivity BottomTab = iota
+	TabGit
+)
+
+// PopupMode tracks any active modal/dropdown overlay.
+type PopupMode int
+
+const (
+	PopupNone PopupMode = iota
+	PopupRepo
+)
+
+// PaneItem is the merged per-pane view rendered in the sidebar.
+type PaneItem struct {
+	PaneID       string
+	SessionName  string
+	WindowID     string
+	WindowName   string
+	Active       bool
+	PanePID      int
+	Cwd          string
+	RepoKey      string
+	RepoName     string
+	Branch       string
+	IsWorktree   bool
+	State        state.PaneState
+	SessionTitle string
+	Ports        []int
+	Activity     []state.ActivityEntry
+	Tasks        *state.TaskProgress
+}
+
+// RepoGroup holds panes belonging to the same git repository (main + worktrees).
+type RepoGroup struct {
+	Key   string
+	Name  string
+	Panes []PaneItem
+}
+
+type statusCountSummary struct {
+	all, running, background, waiting, idle, err int
+}
+
+// Messages emitted by tickers, fsnotify, SIGUSR1, and background workers.
+type (
+	tickSpinnerMsg   struct{}
+	tickRefreshMsg   struct{}
+	tickSlowSweepMsg struct{}
+	tickGitMsg       struct{}
+	tickSessionsMsg  struct{}
+	tickCodexMsg     struct{}
+	fsChangedMsg     struct{}
+	sigUSR1Msg       struct{}
+
+	refreshResultMsg struct {
+		groups     []RepoGroup
+		procSnap   *proc.Snapshot
+		portsByPID map[int][]int
+	}
+	gitResultMsg struct {
+		dir    string
+		status gitinfo.Status
+	}
+	sessionsResultMsg struct {
+		titles map[string]string
+	}
+	codexResultMsg struct {
+		threads map[string]codexdaemon.Thread
+	}
+)
+
+// Model implements tea.Model for the tmux-agents sidebar TUI.
+type Model struct {
+	Store      *state.Store
+	Tmux       *tmux.Client
+	Git        *gitinfo.Poller
+	Sessions   *sessions.Scanner
+	Theme      theme.ColorTheme
+	Icons      theme.StatusIcons
+	Version    string
+	SelfPaneID string
+	Now        func() time.Time
+	Location   *time.Location
+
+	Width        int
+	Height       int
+	BottomHeight int
+
+	Groups       []RepoGroup
+	StatusFilter StatusFilter
+	RepoFilter   string
+	Focus        Focus
+	SelectedIdx  int
+	PaneScroll   int
+	BottomScroll int
+	SpinnerFrame int
+	Popup        PopupMode
+	RepoPopupIdx int
+	GitStatus    gitinfo.Status
+
+	tabByPane     map[string]BottomTab
+	sessionTitles map[string]string
+	codexThreads  map[string]codexdaemon.Thread
+	portsByPID    map[int][]int
+	procSnap      *proc.Snapshot
+
+	watcher     *state.Watcher
+	sigCh       chan os.Signal
+	lastClickAt time.Time
+
+	// Hit-test geometry computed on render for mouse support.
+	filterHits  []filterHit
+	repoHitX1   int
+	repoHitX2   int
+	paneHits    []paneRowHit
+	bottomHits  bottomTabHits
+	popupBounds popupRect
+}
+
+// NewModel builds a Model wired for live execution inside tmux.
+func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *Model {
+	opts := map[string]string{}
+	if tc != nil {
+		opts = tc.GlobalOptions(context.Background())
+	}
+	bottomH := 20
+	if raw := strings.TrimSpace(opts[tmux.OptSidebarBottomHeight]); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			bottomH = n
+		}
+	}
+	m := &Model{
+		Store:         store,
+		Tmux:          tc,
+		Git:           gitinfo.NewPoller(),
+		Sessions:      sessions.NewScanner(),
+		Theme:         theme.ColorsFromOptions(opts),
+		Icons:         theme.IconsFromOptions(opts),
+		Version:       version,
+		SelfPaneID:    selfPaneID,
+		Now:           time.Now,
+		Width:         32,
+		Height:        30,
+		BottomHeight:  bottomH,
+		StatusFilter:  parseStatusFilter(opts[tmux.OptSidebarFilter]),
+		RepoFilter:    strings.TrimSpace(opts[tmux.OptSidebarRepoFilter]),
+		Focus:         FocusPanes,
+		tabByPane:     map[string]BottomTab{},
+		sessionTitles: map[string]string{},
+		codexThreads:  map[string]codexdaemon.Thread{},
+	}
+	if store != nil {
+		if w, err := state.Watch(store); err == nil {
+			m.watcher = w
+		}
+	}
+	return m
+}
+
+// Close releases background watcher and signal resources.
+func (m *Model) Close() {
+	if m.watcher != nil {
+		_ = m.watcher.Close()
+		m.watcher = nil
+	}
+	if m.sigCh != nil {
+		signal.Stop(m.sigCh)
+		m.sigCh = nil
+	}
+	if m.Tmux != nil && m.SelfPaneID != "" {
+		_ = m.Tmux.SetPaneOption(context.Background(), m.SelfPaneID, tmux.OptSidebarPID, "")
+	}
+}
+
+func (m *Model) Init() tea.Cmd {
+	if m.Tmux != nil && m.SelfPaneID != "" {
+		_ = m.Tmux.SetPaneOption(context.Background(), m.SelfPaneID, tmux.OptSidebarPID, strconv.Itoa(os.Getpid()))
+	}
+	m.sigCh = make(chan os.Signal, 1)
+	signal.Notify(m.sigCh, syscall.SIGUSR1)
+
+	cmds := []tea.Cmd{
+		m.cmdRefresh(true),
+		m.cmdScanSessions(),
+		m.cmdPollCodex(),
+		m.cmdPollGit(),
+		tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return tickSpinnerMsg{} }),
+		tea.Tick(time.Second, func(time.Time) tea.Msg { return tickRefreshMsg{} }),
+		tea.Tick(10*time.Second, func(time.Time) tea.Msg { return tickSlowSweepMsg{} }),
+		tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickGitMsg{} }),
+		tea.Tick(10*time.Second, func(time.Time) tea.Msg { return tickSessionsMsg{} }),
+		tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickCodexMsg{} }),
+		waitForSignal(m.sigCh),
+	}
+	if m.watcher != nil {
+		cmds = append(cmds, waitForFS(m.watcher.Events()))
+	}
+	return tea.Batch(cmds...)
+}
+
+func waitForFS(ch <-chan struct{}) tea.Cmd {
+	return func() tea.Msg {
+		_, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return fsChangedMsg{}
+	}
+}
+
+func waitForSignal(ch <-chan os.Signal) tea.Cmd {
+	return func() tea.Msg {
+		_, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return sigUSR1Msg{}
+	}
+}
+
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.Width = msg.Width
+		m.Height = msg.Height
+		return m, nil
+
+	case tickSpinnerMsg:
+		if m.hasRunningPane() {
+			m.SpinnerFrame = (m.SpinnerFrame + 1) % len(spinnerPulse)
+		}
+		return m, tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return tickSpinnerMsg{} })
+
+	case tickRefreshMsg:
+		return m, tea.Batch(
+			m.cmdRefresh(false),
+			tea.Tick(time.Second, func(time.Time) tea.Msg { return tickRefreshMsg{} }),
+		)
+
+	case tickSlowSweepMsg:
+		return m, tea.Batch(
+			m.cmdRefresh(true),
+			tea.Tick(10*time.Second, func(time.Time) tea.Msg { return tickSlowSweepMsg{} }),
+		)
+
+	case fsChangedMsg:
+		var cmds []tea.Cmd
+		cmds = append(cmds, m.cmdRefresh(false))
+		if m.watcher != nil {
+			cmds = append(cmds, waitForFS(m.watcher.Events()))
+		}
+		return m, tea.Batch(cmds...)
+
+	case sigUSR1Msg:
+		var cmds []tea.Cmd
+		cmds = append(cmds, m.cmdRefresh(false))
+		if m.sigCh != nil {
+			cmds = append(cmds, waitForSignal(m.sigCh))
+		}
+		return m, tea.Batch(cmds...)
+
+	case refreshResultMsg:
+		prevPaneID := m.selectedPaneID()
+		m.Groups = msg.groups
+		if msg.procSnap != nil {
+			m.procSnap = msg.procSnap
+		}
+		if msg.portsByPID != nil {
+			m.portsByPID = msg.portsByPID
+		}
+		m.applySessionTitles()
+		m.restoreSelection(prevPaneID)
+		return m, nil
+
+	case tickGitMsg:
+		var cmds []tea.Cmd
+		if m.ActiveTab() == TabGit {
+			cmds = append(cmds, m.cmdPollGit())
+		}
+		cmds = append(cmds, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickGitMsg{} }))
+		return m, tea.Batch(cmds...)
+
+	case gitResultMsg:
+		if p, ok := m.selectedPane(); ok && p.Cwd == msg.dir {
+			m.GitStatus = msg.status
+		}
+		return m, nil
+
+	case tickSessionsMsg:
+		return m, tea.Batch(
+			m.cmdScanSessions(),
+			tea.Tick(10*time.Second, func(time.Time) tea.Msg { return tickSessionsMsg{} }),
+		)
+
+	case sessionsResultMsg:
+		m.sessionTitles = msg.titles
+		m.applySessionTitles()
+		return m, nil
+
+	case tickCodexMsg:
+		return m, tea.Batch(
+			m.cmdPollCodex(),
+			tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickCodexMsg{} }),
+		)
+
+	case codexResultMsg:
+		m.codexThreads = msg.threads
+		return m, m.cmdRefresh(false)
+
+	case tea.KeyPressMsg:
+		return m.handleKey(msg)
+
+	case tea.MouseClickMsg:
+		return m.handleMouseClick(msg.Mouse())
+
+	case tea.MouseWheelMsg:
+		return m.handleMouseWheel(msg.Mouse())
+	}
+	return m, nil
+}
+
+func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.String()
+	if k == "ctrl+c" || k == "q" {
+		return m, tea.Quit
+	}
+
+	if m.Popup == PopupRepo {
+		opts := m.repoPopupOptions()
+		switch k {
+		case "esc":
+			m.Popup = PopupNone
+		case "j", "down", "ctrl+n":
+			if len(opts) > 0 {
+				m.RepoPopupIdx = (m.RepoPopupIdx + 1) % len(opts)
+			}
+		case "k", "up", "ctrl+p":
+			if len(opts) > 0 {
+				m.RepoPopupIdx = (m.RepoPopupIdx - 1 + len(opts)) % len(opts)
+			}
+		case "enter":
+			if m.RepoPopupIdx >= 0 && m.RepoPopupIdx < len(opts) {
+				if m.RepoPopupIdx == 0 {
+					m.RepoFilter = ""
+				} else {
+					m.RepoFilter = opts[m.RepoPopupIdx]
+				}
+				m.SelectedIdx = 0
+				m.PaneScroll = 0
+				m.persistFilterOptions()
+			}
+			m.Popup = PopupNone
+		}
+		return m, nil
+	}
+
+	switch k {
+	case "esc":
+		m.Focus = FocusPanes
+		return m, nil
+
+	case "tab":
+		m.StatusFilter = (m.StatusFilter + 1) % 6
+		m.SelectedIdx = 0
+		m.PaneScroll = 0
+		m.persistFilterOptions()
+		return m, nil
+
+	case "shift+tab":
+		m.toggleBottomTab()
+		if m.ActiveTab() == TabGit {
+			return m, m.cmdPollGit()
+		}
+		return m, nil
+
+	case "r":
+		m.openRepoPopup()
+		return m, nil
+
+	case "j", "down", "ctrl+n":
+		switch m.Focus {
+		case FocusFilter:
+			m.Focus = FocusPanes
+		case FocusPanes:
+			total := len(m.flatFilteredPanes())
+			if total == 0 || m.SelectedIdx+1 >= total {
+				if m.effectiveBottomHeight() > 0 {
+					m.Focus = FocusBottom
+				}
+			} else {
+				m.SelectedIdx++
+				m.BottomScroll = 0
+				if m.ActiveTab() == TabGit {
+					return m, m.cmdPollGit()
+				}
+			}
+		case FocusBottom:
+			m.BottomScroll++
+		}
+		return m, nil
+
+	case "k", "up", "ctrl+p":
+		switch m.Focus {
+		case FocusBottom:
+			if m.BottomScroll > 0 {
+				m.BottomScroll--
+			} else {
+				m.Focus = FocusPanes
+			}
+		case FocusPanes:
+			if m.SelectedIdx > 0 {
+				m.SelectedIdx--
+				m.BottomScroll = 0
+				if m.ActiveTab() == TabGit {
+					return m, m.cmdPollGit()
+				}
+			} else {
+				m.Focus = FocusFilter
+			}
+		}
+		return m, nil
+
+	case "h", "left":
+		if m.Focus == FocusFilter {
+			m.StatusFilter = (m.StatusFilter + 5) % 6
+			m.SelectedIdx = 0
+			m.PaneScroll = 0
+			m.persistFilterOptions()
+		}
+		return m, nil
+
+	case "l", "right":
+		if m.Focus == FocusFilter {
+			m.StatusFilter = (m.StatusFilter + 1) % 6
+			m.SelectedIdx = 0
+			m.PaneScroll = 0
+			m.persistFilterOptions()
+		}
+		return m, nil
+
+	case "enter":
+		if m.Focus == FocusPanes {
+			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
+				_ = m.Tmux.FocusPane(context.Background(), p.SessionName, p.WindowID, p.PaneID)
+			}
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) handleMouseClick(ev tea.Mouse) (tea.Model, tea.Cmd) {
+	if ev.Button != tea.MouseLeft {
+		return m, nil
+	}
+	now := m.Now()
+
+	// Popup click handling.
+	if m.Popup == PopupRepo {
+		b := m.popupBounds
+		if ev.X >= b.xStart && ev.X < b.xEnd && ev.Y >= b.itemsYStart && ev.Y < b.yEnd-1 {
+			idx := ev.Y - b.itemsYStart
+			opts := m.repoPopupOptions()
+			if idx >= 0 && idx < len(opts) {
+				if idx == 0 {
+					m.RepoFilter = ""
+				} else {
+					m.RepoFilter = opts[idx]
+				}
+				m.SelectedIdx = 0
+				m.PaneScroll = 0
+				m.persistFilterOptions()
+			}
+		}
+		m.Popup = PopupNone
+		return m, nil
+	}
+
+	// Row 0: status filter bar (150ms debounce).
+	if ev.Y == 0 {
+		if now.Sub(m.lastClickAt) < 150*time.Millisecond {
+			return m, nil
+		}
+		m.lastClickAt = now
+		for _, h := range m.filterHits {
+			if ev.X >= h.xStart && ev.X < h.xEnd {
+				m.StatusFilter = h.filter
+				m.SelectedIdx = 0
+				m.PaneScroll = 0
+				m.persistFilterOptions()
+				break
+			}
+		}
+		return m, nil
+	}
+
+	// Row 1: repo filter dropdown.
+	if ev.Y == 1 && ev.X >= m.repoHitX1 && ev.X < m.repoHitX2 {
+		m.openRepoPopup()
+		return m, nil
+	}
+
+	// Bottom tab header click.
+	if m.effectiveBottomHeight() > 0 && ev.Y == m.bottomHits.y {
+		if ev.X >= m.bottomHits.actStart && ev.X < m.bottomHits.actEnd {
+			m.setActiveTab(TabActivity)
+			m.Focus = FocusBottom
+			return m, nil
+		}
+		if ev.X >= m.bottomHits.gitStart && ev.X < m.bottomHits.gitEnd {
+			m.setActiveTab(TabGit)
+			m.Focus = FocusBottom
+			return m, m.cmdPollGit()
+		}
+	}
+
+	// Pane rows: select + activate pane.
+	for _, h := range m.paneHits {
+		if ev.Y >= h.yStart && ev.Y < h.yEnd {
+			m.SelectedIdx = h.paneIndex
+			m.Focus = FocusPanes
+			m.BottomScroll = 0
+			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
+				_ = m.Tmux.FocusPane(context.Background(), p.SessionName, p.WindowID, p.PaneID)
+			}
+			if m.ActiveTab() == TabGit {
+				return m, m.cmdPollGit()
+			}
+			return m, nil
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) handleMouseWheel(ev tea.Mouse) (tea.Model, tea.Cmd) {
+	bottomH := m.effectiveBottomHeight()
+	inBottom := bottomH > 0 && ev.Y >= m.Height-bottomH
+
+	switch ev.Button {
+	case tea.MouseWheelUp:
+		if inBottom {
+			if m.BottomScroll > 0 {
+				m.BottomScroll--
+			}
+		} else if m.PaneScroll > 0 {
+			m.PaneScroll--
+		}
+	case tea.MouseWheelDown:
+		if inBottom {
+			m.BottomScroll++
+		} else {
+			m.PaneScroll++
+		}
+	}
+	return m, nil
+}
+
+// RenderString renders the full TUI frame as a string (used by View and golden tests).
+func (m *Model) RenderString() string {
+	w := m.Width
+	h := m.Height
+	if w < 8 {
+		w = 8
+	}
+	if h < 4 {
+		h = 4
+	}
+
+	bottomH := m.effectiveBottomHeight()
+	topListH := h - 2 - bottomH
+	if topListH < 1 {
+		topListH = 1
+		bottomH = max(0, h-2-topListH)
+	}
+
+	row0, fHits := m.renderFilterBar(w)
+	m.filterHits = fHits
+
+	row1, rx1, rx2 := m.renderRepoHeader(w)
+	m.repoHitX1, m.repoHitX2 = rx1, rx2
+
+	paneLines, pHits := m.renderPaneList(w, topListH)
+	m.paneHits = pHits
+
+	lines := make([]string, 0, h)
+	lines = append(lines, row0, row1)
+	lines = append(lines, paneLines...)
+
+	if bottomH >= 3 {
+		bottomLines, bHits := m.renderBottomPanel(w, bottomH, len(lines))
+		m.bottomHits = bHits
+		lines = append(lines, bottomLines...)
+	}
+
+	if m.Popup == PopupRepo {
+		lines, m.popupBounds = m.overlayRepoPopup(lines, w)
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+func (m *Model) View() tea.View {
+	v := tea.NewView(m.RenderString())
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
+}
+
+func (m *Model) effectiveBottomHeight() int {
+	if m.BottomHeight <= 0 || m.Height < 8 {
+		return 0
+	}
+	maxBottom := m.Height - 4
+	if maxBottom < 3 {
+		return 0
+	}
+	return min(m.BottomHeight, maxBottom)
+}
+
+func (m *Model) statusCounts() statusCountSummary {
+	var c statusCountSummary
+	for _, g := range m.Groups {
+		if m.RepoFilter != "" && g.Name != m.RepoFilter {
+			continue
+		}
+		for _, p := range g.Panes {
+			c.all++
+			switch p.State.Status {
+			case state.StatusRunning:
+				c.running++
+			case state.StatusBackground:
+				c.background++
+			case state.StatusWaiting:
+				c.waiting++
+			case state.StatusIdle:
+				c.idle++
+			case state.StatusError:
+				c.err++
+			}
+		}
+	}
+	return c
+}
+
+func (m *Model) filteredGroups() []RepoGroup {
+	var out []RepoGroup
+	for _, g := range m.Groups {
+		if m.RepoFilter != "" && g.Name != m.RepoFilter {
+			continue
+		}
+		var kept []PaneItem
+		for _, p := range g.Panes {
+			if m.matchesStatus(p.State.Status) {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) > 0 {
+			out = append(out, RepoGroup{Key: g.Key, Name: g.Name, Panes: kept})
+		}
+	}
+	return out
+}
+
+func (m *Model) matchesStatus(st state.PaneStatus) bool {
+	switch m.StatusFilter {
+	case FilterAll:
+		return true
+	case FilterRunning:
+		return st == state.StatusRunning
+	case FilterBackground:
+		return st == state.StatusBackground
+	case FilterWaiting:
+		return st == state.StatusWaiting
+	case FilterIdle:
+		return st == state.StatusIdle
+	case FilterError:
+		return st == state.StatusError
+	default:
+		return true
+	}
+}
+
+func (m *Model) flatFilteredPanes() []PaneItem {
+	var out []PaneItem
+	for _, g := range m.filteredGroups() {
+		out = append(out, g.Panes...)
+	}
+	return out
+}
+
+func (m *Model) selectedPane() (PaneItem, bool) {
+	panes := m.flatFilteredPanes()
+	if len(panes) == 0 {
+		return PaneItem{}, false
+	}
+	if m.SelectedIdx < 0 {
+		m.SelectedIdx = 0
+	}
+	if m.SelectedIdx >= len(panes) {
+		m.SelectedIdx = len(panes) - 1
+	}
+	return panes[m.SelectedIdx], true
+}
+
+func (m *Model) selectedPaneID() string {
+	if p, ok := m.selectedPane(); ok {
+		return p.PaneID
+	}
+	return ""
+}
+
+func (m *Model) selectedRepoName() string {
+	if p, ok := m.selectedPane(); ok {
+		return p.RepoName
+	}
+	return ""
+}
+
+func (m *Model) restoreSelection(prevPaneID string) {
+	panes := m.flatFilteredPanes()
+	if len(panes) == 0 {
+		m.SelectedIdx = 0
+		return
+	}
+	if prevPaneID != "" {
+		for i, p := range panes {
+			if p.PaneID == prevPaneID {
+				m.SelectedIdx = i
+				return
+			}
+		}
+	}
+	if m.SelectedIdx >= len(panes) {
+		m.SelectedIdx = len(panes) - 1
+	}
+}
+
+func (m *Model) ActiveTab() BottomTab {
+	p, ok := m.selectedPane()
+	if !ok {
+		return TabActivity
+	}
+	if tab, exists := m.tabByPane[p.PaneID]; exists {
+		return tab
+	}
+	if p.State.Agent != state.AgentUnknown {
+		return TabActivity
+	}
+	return TabGit
+}
+
+func (m *Model) setActiveTab(tab BottomTab) {
+	if p, ok := m.selectedPane(); ok {
+		m.tabByPane[p.PaneID] = tab
+		m.BottomScroll = 0
+	}
+}
+
+func (m *Model) toggleBottomTab() {
+	if m.ActiveTab() == TabActivity {
+		m.setActiveTab(TabGit)
+	} else {
+		m.setActiveTab(TabActivity)
+	}
+}
+
+func (m *Model) openRepoPopup() {
+	m.Popup = PopupRepo
+	opts := m.repoPopupOptions()
+	m.RepoPopupIdx = 0
+	for i, name := range opts {
+		if i > 0 && name == m.RepoFilter {
+			m.RepoPopupIdx = i
+			break
+		}
+	}
+}
+
+func (m *Model) repoPopupOptions() []string {
+	opts := []string{"All"}
+	for _, g := range m.Groups {
+		opts = append(opts, g.Name)
+	}
+	return opts
+}
+
+func (m *Model) hasRunningPane() bool {
+	for _, g := range m.Groups {
+		for _, p := range g.Panes {
+			if p.State.Status == state.StatusRunning {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *Model) applySessionTitles() {
+	for gi := range m.Groups {
+		for pi := range m.Groups[gi].Panes {
+			p := &m.Groups[gi].Panes[pi]
+			if p.State.SessionID == "" {
+				continue
+			}
+			// Live Codex daemon thread name takes precedence over scanned titles.
+			if th, ok := m.codexThreads[p.State.SessionID]; ok && th.Name != "" {
+				p.SessionTitle = th.Name
+				continue
+			}
+			if title := m.sessionTitles[p.State.SessionID]; title != "" {
+				p.SessionTitle = title
+			}
+		}
+	}
+}
+
+func (m *Model) persistFilterOptions() {
+	if m.Tmux == nil {
+		return
+	}
+	go func(sf, rf string) {
+		ctx := context.Background()
+		_ = m.Tmux.SetGlobalOption(ctx, tmux.OptSidebarFilter, sf)
+		_ = m.Tmux.SetGlobalOption(ctx, tmux.OptSidebarRepoFilter, rf)
+	}(m.StatusFilter.String(), m.RepoFilter)
+}
+
+func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
+	tc := m.Tmux
+	store := m.Store
+	codexThreads := m.codexThreads
+	prevSnap := m.procSnap
+	prevPorts := m.portsByPID
+
+	return func() tea.Msg {
+		if tc == nil || store == nil {
+			return nil
+		}
+		ctx := context.Background()
+		livePanes, err := tc.ListPanes(ctx)
+		if err != nil {
+			return nil
+		}
+		stored, _ := store.ReadAllPanes()
+
+		snap := prevSnap
+		portsByPID := prevPorts
+		if slowSweep || snap == nil {
+			if s, err := proc.TakeSnapshot(ctx); err == nil {
+				snap = s
+			}
+			portsByPID = proc.ListeningPortsByPID(ctx)
+		}
+
+		liveIDs := make(map[string]bool, len(livePanes))
+		repoMap := map[string]*RepoGroup{}
+
+		for _, lp := range livePanes {
+			liveIDs[lp.PaneID] = true
+			if lp.IsSidebar() || lp.Dead {
+				continue
+			}
+
+			ps := stored[lp.PaneID]
+			if snap != nil && snap.HasClaudeRemoteControl(lp.PanePID) {
+				if ps != nil {
+					_ = store.DeletePane(lp.PaneID)
+				}
+				continue
+			}
+
+			// Detect live agent from process tree when not yet registered by hooks,
+			// or sweep non-Claude agents that returned to a plain shell.
+			detectedAgent := state.AgentUnknown
+			if snap != nil {
+				detectedAgent = snap.DetectAgent(lp.PanePID)
+			}
+
+			// Codex daemon thread mapping (strictly via pane title UUID + live codex daemon client).
+			if snap != nil && snap.HasCodexDaemonClient(lp.PanePID) && len(codexThreads) > 0 {
+				if th, ok := codexdaemon.ThreadForTitle(lp.Title, codexThreads); ok {
+					if ps == nil {
+						ps = &state.PaneState{PaneID: lp.PaneID}
+					}
+					if ps.SessionID != "" && ps.SessionID != th.ID {
+						// Thread switched in this pane: reset transient fields & activity.
+						ps.Prompt = ""
+						ps.PromptSource = ""
+						ps.LatestResponse = ""
+						ps.StartedAt = 0
+						ps.Subagents = nil
+						ps.BgCmd = ""
+						_ = store.ClearActivity(lp.PaneID)
+					}
+					ps.Agent = state.AgentCodex
+					ps.CodexDaemon = true
+					ps.SessionID = th.ID
+					ps.Status = th.Status
+					ps.WaitReason = th.WaitReason
+					ps.Attention = th.Status == state.StatusWaiting || th.Status == state.StatusError
+					if th.Cwd != "" {
+						ps.Cwd = th.Cwd
+					}
+					if ps.Prompt == "" && th.Preview != "" {
+						ps.Prompt = strings.Join(strings.Fields(th.Preview), " ")
+						ps.PromptSource = "user"
+					}
+					_ = store.WritePane(ps)
+				}
+			}
+
+			if ps == nil && detectedAgent == state.AgentUnknown {
+				continue
+			}
+
+			// Sweep non-Claude agents whose pane fell back to a shell with no agent descendant.
+			if ps != nil && ps.Agent != state.AgentClaude && detectedAgent == state.AgentUnknown && tmux.IsShellCommand(lp.CurrentCommand) {
+				if slowSweep {
+					_ = store.DeletePane(lp.PaneID)
+					continue
+				}
+			}
+
+			var paneState state.PaneState
+			if ps != nil {
+				paneState = *ps
+			} else {
+				paneState = state.PaneState{
+					PaneID: lp.PaneID,
+					Agent:  detectedAgent,
+					Status: state.StatusIdle,
+					Cwd:    lp.CurrentPath,
+				}
+			}
+			if paneState.Agent == state.AgentUnknown {
+				paneState.Agent = detectedAgent
+			}
+			if paneState.PermissionMode == state.PermDefault && snap != nil {
+				paneState.PermissionMode = snap.InferPermissionMode(lp.PanePID, paneState.Agent)
+			}
+			if slowSweep && paneState.BgCmd != "" && snap != nil && !snap.HasBgCommand(lp.PanePID, paneState.BgCmd) {
+				paneState.BgCmd = ""
+				if paneState.Status == state.StatusBackground {
+					paneState.Status = state.StatusIdle
+				}
+				_ = store.WritePane(&paneState)
+			}
+
+			cwd := paneState.Cwd
+			if cwd == "" {
+				cwd = lp.CurrentPath
+			}
+			repoID := gitinfo.ProbeRepo(ctx, cwd)
+			branch := repoID.Branch
+			if paneState.Worktree != nil && paneState.Worktree.Branch != "" {
+				branch = paneState.Worktree.Branch
+			}
+			isWT := repoID.IsWorktree || paneState.Worktree != nil
+
+			entries, _ := store.ReadActivity(lp.PaneID)
+			item := PaneItem{
+				PaneID:      lp.PaneID,
+				SessionName: lp.SessionName,
+				WindowID:    lp.WindowID,
+				WindowName:  lp.WindowName,
+				Active:      lp.WindowActive && lp.PaneActive,
+				PanePID:     lp.PanePID,
+				Cwd:         cwd,
+				RepoKey:     repoID.GroupKey,
+				RepoName:    repoID.GroupName,
+				Branch:      branch,
+				IsWorktree:  isWT,
+				State:       paneState,
+				Ports:       snap.PanePorts(lp.PanePID, portsByPID),
+				Activity:    entries,
+				Tasks:       state.ExtractTaskProgress(entries),
+			}
+
+			grp := repoMap[repoID.GroupKey]
+			if grp == nil {
+				grp = &RepoGroup{Key: repoID.GroupKey, Name: repoID.GroupName}
+				repoMap[repoID.GroupKey] = grp
+			}
+			grp.Panes = append(grp.Panes, item)
+		}
+
+		if slowSweep {
+			store.PruneDeadPanes(liveIDs)
+		}
+
+		groups := make([]RepoGroup, 0, len(repoMap))
+		for _, g := range repoMap {
+			groups = append(groups, *g)
+		}
+		slices.SortFunc(groups, func(a, b RepoGroup) int {
+			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		})
+		return refreshResultMsg{
+			groups:     groups,
+			procSnap:   snap,
+			portsByPID: portsByPID,
+		}
+	}
+}
+
+func (m *Model) cmdPollGit() tea.Cmd {
+	p, ok := m.selectedPane()
+	if !ok || p.Cwd == "" || m.Git == nil {
+		return nil
+	}
+	dir := p.Cwd
+	poller := m.Git
+	return func() tea.Msg {
+		st := poller.FetchStatus(context.Background(), dir)
+		return gitResultMsg{dir: dir, status: st}
+	}
+}
+
+func (m *Model) cmdScanSessions() tea.Cmd {
+	sc := m.Sessions
+	store := m.Store
+	if sc == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		var extraClaude []string
+		if store != nil {
+			if all, err := store.ReadAllPanes(); err == nil {
+				for _, ps := range all {
+					if ps.ClaudeConfigDir != "" {
+						extraClaude = append(extraClaude, ps.ClaudeConfigDir)
+					}
+				}
+			}
+		}
+		titles := sc.Scan(sessions.Options{ExtraClaudeDirs: extraClaude})
+		return sessionsResultMsg{titles: titles}
+	}
+}
+
+func (m *Model) cmdPollCodex() tea.Cmd {
+	ver := m.Version
+	return func() tea.Msg {
+		sock := codexdaemon.SocketPath(os.Getenv)
+		if sock == "" {
+			return nil
+		}
+		if _, err := os.Stat(sock); err != nil {
+			return nil
+		}
+		ctx := context.Background()
+		client, err := codexdaemon.Connect(ctx, sock, ver)
+		if err != nil {
+			return nil
+		}
+		defer func() { _ = client.Close() }()
+		threads, err := client.Snapshot(ctx)
+		if err != nil {
+			return nil
+		}
+		return codexResultMsg{threads: threads}
+	}
+}

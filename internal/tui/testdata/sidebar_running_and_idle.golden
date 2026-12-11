@@ -1,0 +1,22 @@
+ ≡2  ●1  ◎0  ◐0  ○1  ✕0         
+                             — ▾
+tmux-agents                     
+┃ ● Rewrite sidebar i… auto 2m5s
+    main             :3000, 5173
+    ✔◼◻ 1/3                     
+    └ research #abcd            
+    Implement Bubble Tea v2 UI  
+    and golden tests            
+  ○ agy                         
+    feat/cursor                 
+    ▷ All tests pass.           
+                                
+╭ Activity │ Git ──────────────╮
+│22:15 Bash rm -rf /t… [rm,git]│
+│22:15 Read model.go           │
+│                              │
+│                              │
+│                              │
+│                              │
+│                              │
+╰──────────────────────────────╯

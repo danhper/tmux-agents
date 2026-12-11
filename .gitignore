@@ -1,0 +1,6 @@
+/bin/
+/tmux-agents
+*.test
+*.out
+coverage.txt
+.DS_Store

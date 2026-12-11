@@ -1,0 +1,112 @@
+package tmux
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+type fakeRunner struct {
+	responses map[string]string
+	calls     [][]string
+}
+
+func (f *fakeRunner) Run(_ context.Context, args ...string) (string, error) {
+	f.calls = append(f.calls, append([]string(nil), args...))
+	key := strings.Join(args, " ")
+	if resp, ok := f.responses[key]; ok {
+		return resp, nil
+	}
+	for prefix, resp := range f.responses {
+		if strings.HasPrefix(key, prefix) {
+			return resp, nil
+		}
+	}
+	return "", nil
+}
+
+func TestListPanesDeduplicatesGroupedSessions(t *testing.T) {
+	line1 := strings.Join([]string{"s1", "@1", "dev", "0", "%1", "0", "1234", "claude", "/repo", "title", "0", "", "0"}, fieldSep)
+	line2 := strings.Join([]string{"s2", "@1", "dev", "1", "%1", "1", "1234", "claude", "/repo", "title", "0", "", "0"}, fieldSep)
+	line3 := strings.Join([]string{"s2", "@1", "dev", "1", "%2", "0", "5678", "tmux-agents", "/repo", "", "0", "sidebar", "5678"}, fieldSep)
+
+	r := &fakeRunner{responses: map[string]string{
+		"list-panes -a": strings.Join([]string{line1, line2, line3}, "\n"),
+	}}
+	c := &Client{Runner: r}
+	panes, err := c.ListPanes(context.Background())
+	if err != nil {
+		t.Fatalf("ListPanes: %v", err)
+	}
+	if len(panes) != 2 {
+		t.Fatalf("expected 2 deduplicated panes, got %d: %+v", len(panes), panes)
+	}
+	if panes[0].SessionName != "s2" || !panes[0].PaneActive {
+		t.Fatalf("expected active grouped pane kept, got %+v", panes[0])
+	}
+	if !panes[1].IsSidebar() || panes[1].SidebarPID != 5678 {
+		t.Fatalf("expected sidebar pane, got %+v", panes[1])
+	}
+}
+
+func TestAutoCloseGuardsSharedMultiClientSession(t *testing.T) {
+	r := &fakeRunner{responses: map[string]string{
+		"list-panes -t @1":      "sidebar",
+		"display-message -p -t": "1" + fieldSep + "2",
+	}}
+	c := &Client{Runner: r}
+	if err := c.AutoClose(context.Background(), "@1"); err != nil {
+		t.Fatalf("AutoClose: %v", err)
+	}
+	for _, call := range r.calls {
+		if call[0] == "kill-window" {
+			t.Fatalf("should not kill single window with 2 attached clients")
+		}
+	}
+
+	// Single attached client -> should kill window.
+	r.calls = nil
+	r.responses["display-message -p -t"] = "1" + fieldSep + "1"
+	if err := c.AutoClose(context.Background(), "@1"); err != nil {
+		t.Fatalf("AutoClose: %v", err)
+	}
+	killed := false
+	for _, call := range r.calls {
+		if call[0] == "kill-window" {
+			killed = true
+		}
+	}
+	if !killed {
+		t.Fatal("expected kill-window when single attached client and only sidebar remains")
+	}
+}
+
+func TestToggleCreatesAndKillsSidebar(t *testing.T) {
+	r := &fakeRunner{responses: map[string]string{
+		"list-panes -t @1": "%1" + fieldSep + "" + fieldSep + "1",
+		"show-options -g":  "@sidebar_position left\n@sidebar_width 28\n",
+		"split-window":     "%9",
+	}}
+	c := &Client{Runner: r}
+	if err := c.Toggle(context.Background(), ToggleOptions{WindowID: "@1", BinaryPath: "/bin/tmux-agents"}); err != nil {
+		t.Fatalf("Toggle create: %v", err)
+	}
+	sawSplit := false
+	sawRole := false
+	sawRestore := false
+	for _, call := range r.calls {
+		joined := strings.Join(call, " ")
+		if strings.HasPrefix(joined, "split-window -h -f -b -t @1 -l 28") {
+			sawSplit = true
+		}
+		if joined == "set-option -p -t %9 @pane_role sidebar" {
+			sawRole = true
+		}
+		if joined == "select-pane -t %1" {
+			sawRestore = true
+		}
+	}
+	if !sawSplit || !sawRole || !sawRestore {
+		t.Fatalf("missing expected calls: split=%v role=%v restore=%v calls=%v", sawSplit, sawRole, sawRestore, r.calls)
+	}
+}

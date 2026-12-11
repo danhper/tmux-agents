@@ -1,0 +1,471 @@
+package hook
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/danhper/tmux-agents/internal/adapter"
+	"github.com/danhper/tmux-agents/internal/cmdlabel"
+	"github.com/danhper/tmux-agents/internal/codexdaemon"
+	"github.com/danhper/tmux-agents/internal/notify"
+	"github.com/danhper/tmux-agents/internal/proc"
+	"github.com/danhper/tmux-agents/internal/state"
+	"github.com/danhper/tmux-agents/internal/tmux"
+)
+
+// Env bundles dependencies for executing a hook invocation (easily mocked in tests).
+type Env struct {
+	Store        *state.Store
+	Tmux         *tmux.Client
+	Notifier     notify.Sender
+	NotifyConfig *notify.Config
+	Getenv       func(string) string
+	Now          func() time.Time
+	PID          int
+	Stdin        io.Reader
+	Stdout       io.Writer
+}
+
+// Run processes `tmux-agents hook <agent> <eventName>` and writes any required stdout contract.
+func Run(ctx context.Context, env Env, agentArg, eventName string) error {
+	if env.Getenv == nil {
+		env.Getenv = os.Getenv
+	}
+	if env.Now == nil {
+		env.Now = time.Now
+	}
+	if env.PID == 0 {
+		env.PID = os.Getpid()
+	}
+	if env.Stdout == nil {
+		env.Stdout = io.Discard
+	}
+
+	ad := adapter.Resolve(agentArg)
+	if ad == nil {
+		return nil
+	}
+
+	// agy requires `{}` on stdout for every hook invocation.
+	writeAgyOK := func() {
+		if ad.Agent() == state.AgentAgy {
+			_, _ = io.WriteString(env.Stdout, "{}\n")
+		}
+	}
+
+	payload := ReadPayload(env.Stdin)
+
+	// Drop Claude events originating from `claude remote-control` bridge sessions.
+	if ad.Agent() == state.AgentClaude && env.Getenv("CLAUDE_CODE_ENVIRONMENT_KIND") == "bridge" {
+		return nil
+	}
+
+	// Drop Cursor compatibility replays of Claude hooks.
+	if ad.Agent() != state.AgentCursor && adapter.IsCursorPayload(payload) {
+		writeAgyOK()
+		return nil
+	}
+
+	ev := ad.Parse(eventName, payload)
+	if ev == nil {
+		writeAgyOK()
+		return nil
+	}
+
+	targetPanes := resolveTargetPanes(ctx, env, ad.Agent(), ev.SessionID)
+	if len(targetPanes) == 0 {
+		writeAgyOK()
+		if ev.Response != "" {
+			_, _ = io.WriteString(env.Stdout, ev.Response+"\n")
+		}
+		return nil
+	}
+
+	if env.Store == nil {
+		var err error
+		env.Store, err = state.Open(state.DefaultDir(env.Getenv))
+		if err != nil {
+			writeAgyOK()
+			return err
+		}
+	}
+
+	notifyCfg := loadNotifyConfig(ctx, env)
+	claudeCfgDir := ""
+	if ad.Agent() == state.AgentClaude {
+		claudeCfgDir = strings.TrimSpace(env.Getenv("CLAUDE_CONFIG_DIR"))
+	}
+
+	for _, paneID := range targetPanes {
+		applyEvent(ctx, env, paneID, ev, claudeCfgDir, notifyCfg)
+	}
+
+	writeAgyOK()
+	if ev.Response != "" {
+		_, _ = io.WriteString(env.Stdout, ev.Response+"\n")
+	}
+	return nil
+}
+
+func loadNotifyConfig(ctx context.Context, env Env) notify.Config {
+	if env.NotifyConfig != nil {
+		return *env.NotifyConfig
+	}
+	if env.Tmux == nil {
+		return notify.Config{Enabled: false}
+	}
+	return notify.ConfigFromOptions(env.Tmux.GlobalOptions(ctx))
+}
+
+func resolveTargetPanes(ctx context.Context, env Env, agent state.AgentType, sessionID string) []string {
+	envPane := strings.TrimSpace(env.Getenv("TMUX_PANE"))
+
+	// Codex daemon hooks may inherit the daemon's TMUX_PANE (or none).
+	// Route by session_id match against stored state & pane titles with live Codex process trees.
+	if agent == state.AgentCodex && sessionID != "" && env.Tmux != nil && env.Store != nil {
+		if routed := routeCodexHookPanes(ctx, env, sessionID, envPane); len(routed) > 0 {
+			return routed
+		}
+	}
+
+	if envPane == "" {
+		return nil
+	}
+	return []string{envPane}
+}
+
+func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string) []string {
+	panes, err := env.Tmux.ListPanes(ctx)
+	if err != nil || len(panes) == 0 {
+		return nil
+	}
+	snap, _ := proc.TakeSnapshot(ctx)
+	stored, _ := env.Store.ReadAllPanes()
+
+	var matched []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			matched = append(matched, id)
+		}
+	}
+
+	for _, p := range panes {
+		if p.IsSidebar() || p.Dead {
+			continue
+		}
+		if ps := stored[p.PaneID]; ps != nil && ps.SessionID == sessionID {
+			add(p.PaneID)
+			continue
+		}
+		if prefix := codexdaemon.TitleThreadPrefix(p.Title); prefix != "" && strings.HasPrefix(sessionID, prefix) {
+			if snap == nil || snap.DetectAgent(p.PanePID) == state.AgentCodex {
+				add(p.PaneID)
+			}
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+
+	// Only fall back to inherited $TMUX_PANE if our hook PID is an actual descendant of that pane.
+	if envPane != "" && snap != nil {
+		for _, p := range panes {
+			if p.PaneID == envPane && snap.IsDescendant(p.PanePID, env.PID) {
+				return []string{envPane}
+			}
+		}
+	}
+	return nil
+}
+
+func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEvent, claudeCfgDir string, notifyCfg notify.Config) {
+	now := env.Now().Unix()
+
+	switch ev.Kind {
+	case adapter.EventSessionEnd:
+		ps, _ := env.Store.ReadPane(paneID)
+		// Subagent parent protection: don't wipe parent while child subagents are active.
+		if ps != nil && len(ps.Subagents) > 0 {
+			return
+		}
+		_ = env.Store.DeletePane(paneID)
+		return
+
+	case adapter.EventActivityLog:
+		ps, _ := env.Store.ReadPane(paneID)
+		cwd := ""
+		if ps != nil {
+			cwd = ps.Cwd
+		}
+		lbl := cmdlabel.Extract(ev.ToolName, ev.ToolInput, ev.ToolResponse, cwd)
+		_ = env.Store.AppendActivity(paneID, state.ActivityEntry{
+			Timestamp:    now,
+			Tool:         ev.ToolName,
+			Label:        lbl.Label,
+			Summary:      lbl.Summary,
+			Tags:         lbl.Tags,
+			FromSubagent: ev.FromSubagent,
+			TaskID:       lbl.TaskID,
+			TaskSubject:  lbl.TaskSubject,
+			TaskStatus:   lbl.TaskStatus,
+		})
+		// Subagent tool calls are logged without touching parent pane status/mode/bg_cmd.
+		if ev.FromSubagent {
+			return
+		}
+		// Handle plan mode switches and background shell hints.
+		if ev.ToolName == "EnterPlanMode" || ev.ToolName == "ExitPlanMode" || lbl.BgCmd != "" {
+			_, _ = env.Store.UpdatePane(paneID, func(p *state.PaneState) {
+				switch ev.ToolName {
+				case "EnterPlanMode":
+					p.PermissionMode = state.PermPlan
+				case "ExitPlanMode":
+					if p.PermissionMode == state.PermPlan {
+						p.PermissionMode = state.PermDefault
+					}
+				}
+				if lbl.BgCmd != "" {
+					p.BgCmd = lbl.BgCmd
+					if p.Status == "" || p.Status == state.StatusIdle {
+						p.Status = state.StatusBackground
+					}
+				}
+			})
+		}
+		return
+	}
+
+	var notifyTitle, notifyBody string
+	updated, err := env.Store.UpdatePane(paneID, func(p *state.PaneState) {
+		updateMeta(p, ev, claudeCfgDir)
+
+		switch ev.Kind {
+		case adapter.EventSessionStart:
+			if p.Status == "" {
+				p.Status = state.StatusIdle
+			}
+			p.Attention = false
+			p.WaitReason = ""
+			if ev.Source == "startup" || ev.Source == "clear" {
+				p.Prompt = ""
+				p.PromptSource = ""
+				p.LatestResponse = ""
+				p.StartedAt = 0
+				p.BgCmd = ""
+				_ = env.Store.ClearActivity(paneID)
+			}
+
+		case adapter.EventUserPromptSubmit:
+			p.Status = state.StatusRunning
+			p.Attention = false
+			p.WaitReason = ""
+			p.StartedAt = now
+			p.LatestResponse = ""
+			p.NotificationRunID = fmt.Sprintf("%d", now)
+			if strings.TrimSpace(ev.Prompt) != "" {
+				p.Prompt = compactText(ev.Prompt)
+				p.PromptSource = "user"
+			}
+			_ = env.Store.AppendActivity(paneID, state.ActivityEntry{
+				Timestamp: now,
+				TaskReset: true,
+			})
+
+		case adapter.EventNotification:
+			if ev.MetaOnly {
+				return
+			}
+			p.Status = state.StatusWaiting
+			p.Attention = true
+			p.WaitReason = ev.WaitReason
+			fp := ev.WaitReason
+			if notify.ShouldNotify(notifyCfg, p, "notification", fp, now) {
+				notifyTitle = notificationTitle(p, "Needs attention")
+				notifyBody = FormatWaitReason(ev.WaitReason)
+			}
+
+		case adapter.EventStop:
+			p.Status = state.StatusIdle
+			p.Attention = false
+			p.WaitReason = ""
+			p.StartedAt = 0
+			p.Subagents = nil
+			if p.PendingWorktreeRemove {
+				p.Worktree = nil
+				p.PendingWorktreeRemove = false
+			}
+			msg := strings.TrimSpace(ev.LastMessage)
+			if msg != "" {
+				p.LatestResponse = msg
+				p.Prompt = compactText(msg)
+				p.PromptSource = "response"
+			} else if p.PromptSource == "response" {
+				// Don't leak previous turn's reply after a canceled/interrupted turn.
+				p.Prompt = ""
+				p.PromptSource = ""
+				p.LatestResponse = ""
+			}
+			fp := p.SessionID + ":" + p.NotificationRunID
+			if notify.ShouldNotify(notifyCfg, p, "stop", fp, now) {
+				notifyTitle = notificationTitle(p, "Finished")
+				if msg != "" {
+					notifyBody = truncateRunes(compactText(msg), 120)
+				} else {
+					notifyBody = "Agent turn complete"
+				}
+			}
+
+		case adapter.EventStopFailure:
+			p.Status = state.StatusError
+			p.Attention = true
+			p.StartedAt = 0
+			p.Subagents = nil
+			p.WaitReason = ev.Error
+			if p.WaitReason == "" {
+				p.WaitReason = "error"
+			}
+			if notify.ShouldNotify(notifyCfg, p, "stop_failure", p.WaitReason, now) {
+				notifyTitle = notificationTitle(p, "Error")
+				notifyBody = p.WaitReason
+			}
+
+		case adapter.EventPermissionDenied:
+			p.Status = state.StatusWaiting
+			p.Attention = true
+			p.WaitReason = "permission_denied"
+			if notify.ShouldNotify(notifyCfg, p, "permission_denied", "permission_denied", now) {
+				notifyTitle = notificationTitle(p, "Permission denied")
+				notifyBody = "Tool call denied"
+			}
+
+		case adapter.EventCwdChanged:
+			// updateMeta already updated Cwd and Worktree.
+
+		case adapter.EventSubagentStart:
+			if ev.AgentType != "" {
+				exists := false
+				for _, sa := range p.Subagents {
+					if ev.AgentID != "" && sa.ID == ev.AgentID {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					p.Subagents = append(p.Subagents, state.Subagent{
+						ID:   ev.AgentID,
+						Type: ev.AgentType,
+					})
+				}
+			}
+
+		case adapter.EventSubagentStop:
+			if len(p.Subagents) > 0 {
+				next := p.Subagents[:0]
+				removed := false
+				for _, sa := range p.Subagents {
+					if !removed && ((ev.AgentID != "" && sa.ID == ev.AgentID) || (ev.AgentID == "" && sa.Type == ev.AgentType)) {
+						removed = true
+						continue
+					}
+					next = append(next, sa)
+				}
+				p.Subagents = next
+			}
+			if len(p.Subagents) == 0 && p.PendingWorktreeRemove {
+				p.Worktree = nil
+				p.PendingWorktreeRemove = false
+			}
+
+		case adapter.EventTaskCompleted:
+			fp := ev.TaskID + ":" + ev.TaskSubject
+			if notify.ShouldNotify(notifyCfg, p, "task_completed", fp, now) {
+				notifyTitle = notificationTitle(p, "Task completed")
+				if ev.TaskSubject != "" {
+					notifyBody = ev.TaskSubject
+				} else {
+					notifyBody = "Task completed"
+				}
+			}
+
+		case adapter.EventTeammateIdle:
+			if p.Status == state.StatusRunning {
+				p.Status = state.StatusIdle
+			}
+
+		case adapter.EventWorktreeRemove:
+			if len(p.Subagents) > 0 {
+				p.PendingWorktreeRemove = true
+			} else {
+				p.Worktree = nil
+			}
+		}
+	})
+
+	if err == nil && updated != nil && notifyTitle != "" && env.Notifier != nil {
+		_ = env.Notifier.Send(ctx, notifyTitle, notifyBody)
+	}
+}
+
+func updateMeta(p *state.PaneState, ev *adapter.AgentEvent, claudeCfgDir string) {
+	if ev.Agent != state.AgentUnknown {
+		p.Agent = ev.Agent
+	}
+	if ev.Cwd != "" {
+		p.Cwd = ev.Cwd
+	}
+	if ev.PermissionMode != state.PermDefault {
+		p.PermissionMode = ev.PermissionMode
+	}
+	if ev.SessionID != "" {
+		p.SessionID = ev.SessionID
+	}
+	if ev.Worktree != nil {
+		p.Worktree = ev.Worktree
+	}
+	if claudeCfgDir != "" {
+		p.ClaudeConfigDir = claudeCfgDir
+	}
+}
+
+func notificationTitle(p *state.PaneState, suffix string) string {
+	project := filepath.Base(p.Cwd)
+	if project == "" || project == "." || project == "/" {
+		project = p.Agent.Label()
+	}
+	return fmt.Sprintf("%s (%s) — %s", project, p.Agent.Label(), suffix)
+}
+
+// FormatWaitReason turns hook wait_reason tokens into user-friendly labels.
+func FormatWaitReason(reason string) string {
+	switch reason {
+	case "permission_prompt", "permission":
+		return "Approval needed"
+	case "elicitation_dialog", "input":
+		return "Input needed"
+	case "permission_denied":
+		return "Permission denied"
+	case "idle_prompt":
+		return "Waiting for input"
+	default:
+		return strings.ReplaceAll(reason, "_", " ")
+	}
+}
+
+func compactText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}

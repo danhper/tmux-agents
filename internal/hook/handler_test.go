@@ -1,0 +1,128 @@
+package hook
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/danhper/tmux-agents/internal/notify"
+	"github.com/danhper/tmux-agents/internal/state"
+)
+
+type fakeNotifier struct {
+	sent []string
+}
+
+func (f *fakeNotifier) Send(_ context.Context, title, body string) error {
+	f.sent = append(f.sent, title+": "+body)
+	return nil
+}
+
+func TestClaudeLifecycleSubagentProtectionAndRCFilter(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	notif := &fakeNotifier{}
+	cfg := notify.ConfigFromOptions(map[string]string{
+		"@sidebar_notifications":        "on",
+		"@sidebar_notifications_events": "all",
+	})
+	now := int64(2000)
+
+	run := func(envMap map[string]string, agent, ev, body string) string {
+		var out bytes.Buffer
+		err := Run(context.Background(), Env{
+			Store:        store,
+			Notifier:     notif,
+			NotifyConfig: &cfg,
+			Getenv:       func(k string) string { return envMap[k] },
+			Now:          func() time.Time { return time.Unix(now, 0) },
+			Stdin:        strings.NewReader(body),
+			Stdout:       &out,
+		}, agent, ev)
+		if err != nil {
+			t.Fatalf("Run(%s, %s): %v", agent, ev, err)
+		}
+		return out.String()
+	}
+
+	baseEnv := map[string]string{"TMUX_PANE": "%5", "CLAUDE_CONFIG_DIR": "/home/user/.claude.personal"}
+
+	// Remote control bridge events must be dropped.
+	rcEnv := map[string]string{"TMUX_PANE": "%5", "CLAUDE_CODE_ENVIRONMENT_KIND": "bridge"}
+	run(rcEnv, "claude", "session-start", `{"cwd":"/repo","session_id":"rc-1"}`)
+	if ps, _ := store.ReadPane("%5"); ps != nil {
+		t.Fatalf("expected bridge event dropped, got %+v", ps)
+	}
+
+	// Cursor compatibility replay under claude must be dropped.
+	run(baseEnv, "claude", "session-start", `{"cwd":"/repo","cursor_version":"2026.08.25"}`)
+	if ps, _ := store.ReadPane("%5"); ps != nil {
+		t.Fatalf("expected cursor replay dropped, got %+v", ps)
+	}
+
+	// Normal Claude prompt -> running + custom config dir saved.
+	run(baseEnv, "claude", "user-prompt-submit", `{"cwd":"/repo","session_id":"s1","prompt":"fix bug","permission_mode":"plan"}`)
+	ps, _ := store.ReadPane("%5")
+	if ps == nil || ps.Status != state.StatusRunning || ps.ClaudeConfigDir != "/home/user/.claude.personal" || ps.PermissionMode != state.PermPlan {
+		t.Fatalf("unexpected state after prompt: %+v", ps)
+	}
+
+	// Subagent starts -> session-end must NOT delete parent pane.
+	run(baseEnv, "claude", "subagent-start", `{"agent_type":"research","agent_id":"abcd1234"}`)
+	run(baseEnv, "claude", "session-end", `{"end_reason":"child"}`)
+	ps, _ = store.ReadPane("%5")
+	if ps == nil || len(ps.Subagents) != 1 {
+		t.Fatalf("expected parent preserved while subagent active, got %+v", ps)
+	}
+
+	// Stop clears subagents, stores full LatestResponse & compact preview, and notifies.
+	now += 10
+	run(baseEnv, "claude", "stop", `{"cwd":"/repo","session_id":"s1","last_assistant_message":"All tests pass now."}`)
+	ps, _ = store.ReadPane("%5")
+	if ps.Status != state.StatusIdle || len(ps.Subagents) != 0 || ps.PromptSource != "response" || ps.LatestResponse != "All tests pass now." {
+		t.Fatalf("unexpected state after stop: %+v", ps)
+	}
+	if len(notif.sent) != 1 {
+		t.Fatalf("expected 1 desktop notification, got %v", notif.sent)
+	}
+}
+
+func TestAgyAndCodexStdoutContracts(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	_ = Run(context.Background(), Env{
+		Store:  store,
+		Getenv: func(k string) string { return "" }, // outside tmux
+		Stdin:  strings.NewReader(`{"cwd":"/repo"}`),
+		Stdout: &out,
+	}, "agy", "session-start")
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("agy stdout = %q, want {}", out.String())
+	}
+
+	out.Reset()
+	_ = Run(context.Background(), Env{
+		Store:  store,
+		Getenv: func(k string) string { return "%9" },
+		Stdin:  strings.NewReader(`{"cwd":"/repo","session_id":"c1","last_assistant_message":"done"}`),
+		Stdout: &out,
+	}, "codex", "stop")
+	if strings.TrimSpace(out.String()) != `{"continue":true}` {
+		t.Fatalf("codex stop stdout = %q, want {\"continue\":true}", out.String())
+	}
+}
+
+func TestTopLevelStringsStreamingFallback(t *testing.T) {
+	s := newTopLevelStrings("session_id", "cwd")
+	_, _ = s.Write([]byte(`{"huge":{"nested":"ignore"},"session_id":"abc-123","cwd":"/work/repo"}`))
+	if s.values["session_id"] != "abc-123" || s.values["cwd"] != "/work/repo" {
+		t.Fatalf("unexpected extracted values: %+v", s.values)
+	}
+}

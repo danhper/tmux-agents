@@ -1,0 +1,401 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	"charm.land/lipgloss/v2"
+
+	"github.com/danhper/tmux-agents/internal/hook"
+	"github.com/danhper/tmux-agents/internal/state"
+)
+
+var spinnerPulse = []string{"●", "◉", "○", "◉"}
+
+type filterHit struct {
+	filter StatusFilter
+	xStart int
+	xEnd   int
+}
+
+type paneRowHit struct {
+	paneIndex int
+	yStart    int
+	yEnd      int
+}
+
+func (m *Model) renderFilterBar(width int) (string, []filterHit) {
+	counts := m.statusCounts()
+	items := []struct {
+		f     StatusFilter
+		icon  string
+		count int
+		col   lipgloss.Style
+	}{
+		{FilterAll, m.Icons.All, counts.all, lipgloss.NewStyle().Foreground(m.Theme.StatusAll)},
+		{FilterRunning, m.Icons.Running, counts.running, lipgloss.NewStyle().Foreground(m.Theme.StatusRunning)},
+		{FilterBackground, m.Icons.Background, counts.background, lipgloss.NewStyle().Foreground(m.Theme.StatusRunning)},
+		{FilterWaiting, m.Icons.Waiting, counts.waiting, lipgloss.NewStyle().Foreground(m.Theme.StatusWaiting)},
+		{FilterIdle, m.Icons.Idle, counts.idle, lipgloss.NewStyle().Foreground(m.Theme.StatusIdle)},
+		{FilterError, m.Icons.Error, counts.err, lipgloss.NewStyle().Foreground(m.Theme.StatusError)},
+	}
+
+	var b strings.Builder
+	var hits []filterHit
+	x := 1
+	b.WriteByte(' ')
+
+	inactiveStyle := lipgloss.NewStyle().Foreground(m.Theme.FilterInactive)
+	for i, it := range items {
+		if i > 0 {
+			b.WriteString("  ")
+			x += 2
+		}
+		label := fmt.Sprintf("%s%d", it.icon, it.count)
+		w := displayWidth(label)
+		active := m.StatusFilter == it.f
+		style := inactiveStyle
+		if active {
+			style = it.col.Bold(true)
+			if m.Focus == FocusFilter {
+				style = style.Background(m.Theme.SelectionBg)
+			}
+		} else if it.count > 0 {
+			style = it.col
+		}
+		b.WriteString(style.Render(label))
+		hits = append(hits, filterHit{filter: it.f, xStart: x, xEnd: x + w})
+		x += w
+	}
+
+	line := b.String()
+	if pad := width - x; pad > 0 {
+		line += strings.Repeat(" ", pad)
+	}
+	return line, hits
+}
+
+func (m *Model) renderRepoHeader(width int) (string, int, int) {
+	label := "—"
+	if m.RepoFilter != "" {
+		label = m.RepoFilter
+	}
+	suffix := " ▾"
+	maxLabel := width - displayWidth(suffix) - 2
+	if maxLabel < 1 {
+		maxLabel = 1
+	}
+	text := truncateWidth(label, maxLabel) + suffix
+	tw := displayWidth(text)
+	pad := width - tw
+	if pad < 0 {
+		pad = 0
+	}
+	style := lipgloss.NewStyle().Foreground(m.Theme.TextMuted)
+	if m.Popup == PopupRepo || (m.Focus == FocusFilter && m.RepoFilter != "") {
+		style = lipgloss.NewStyle().Foreground(m.Theme.Accent).Bold(true)
+	}
+	return strings.Repeat(" ", pad) + style.Render(text), pad, width
+}
+
+type renderedPaneBlock struct {
+	paneIdx int // -1 for repo header
+	lines   []string
+}
+
+func (m *Model) renderPaneList(width, height int) ([]string, []paneRowHit) {
+	if height <= 0 {
+		return nil, nil
+	}
+	filteredGroups := m.filteredGroups()
+	if len(filteredGroups) == 0 {
+		msg := "No agents"
+		if m.StatusFilter != FilterAll || m.RepoFilter != "" {
+			msg = "No matching agents"
+		}
+		pad := (width - displayWidth(msg)) / 2
+		if pad < 0 {
+			pad = 0
+		}
+		empty := make([]string, height)
+		empty[0] = strings.Repeat(" ", pad) + lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(msg)
+		for i := 1; i < height; i++ {
+			empty[i] = strings.Repeat(" ", width)
+		}
+		return empty, nil
+	}
+
+	var blocks []renderedPaneBlock
+	flatIdx := 0
+	selectedStartLine := 0
+	selectedEndLine := 0
+	totalLines := 0
+
+	for _, grp := range filteredGroups {
+		headerStyle := lipgloss.NewStyle().Foreground(m.Theme.SessionHeader).Bold(true)
+		if m.Focus == FocusPanes && m.selectedRepoName() == grp.Name {
+			headerStyle = lipgloss.NewStyle().Foreground(m.Theme.Accent).Bold(true)
+		}
+		hdrLine := padRight(headerStyle.Render(truncateWidth(grp.Name, width)), width)
+		blocks = append(blocks, renderedPaneBlock{paneIdx: -1, lines: []string{hdrLine}})
+		totalLines++
+
+		for _, pane := range grp.Panes {
+			selected := flatIdx == m.SelectedIdx
+			lines := m.renderPaneRow(pane, width, selected)
+			if selected {
+				selectedStartLine = totalLines
+				selectedEndLine = totalLines + len(lines)
+			}
+			blocks = append(blocks, renderedPaneBlock{paneIdx: flatIdx, lines: lines})
+			totalLines += len(lines)
+			flatIdx++
+		}
+	}
+
+	// Adjust scroll offset to keep selected pane visible.
+	if selectedStartLine < m.PaneScroll {
+		m.PaneScroll = selectedStartLine
+	}
+	if selectedEndLine > m.PaneScroll+height {
+		m.PaneScroll = selectedEndLine - height
+	}
+	maxScroll := totalLines - height
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if m.PaneScroll > maxScroll {
+		m.PaneScroll = maxScroll
+	}
+	if m.PaneScroll < 0 {
+		m.PaneScroll = 0
+	}
+
+	var visible []string
+	var hits []paneRowHit
+	curY := 0
+	for _, blk := range blocks {
+		blkStart := curY
+		blkEnd := curY + len(blk.lines)
+		curY = blkEnd
+
+		if blkEnd <= m.PaneScroll || blkStart >= m.PaneScroll+height {
+			continue
+		}
+		visStart := max(blkStart, m.PaneScroll)
+		visEnd := min(blkEnd, m.PaneScroll+height)
+		if blk.paneIdx >= 0 {
+			hits = append(hits, paneRowHit{
+				paneIndex: blk.paneIdx,
+				yStart:    2 + (visStart - m.PaneScroll),
+				yEnd:      2 + (visEnd - m.PaneScroll),
+			})
+		}
+		for y := visStart; y < visEnd; y++ {
+			visible = append(visible, blk.lines[y-blkStart])
+		}
+	}
+	for len(visible) < height {
+		visible = append(visible, strings.Repeat(" ", width))
+	}
+	return visible, hits
+}
+
+func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
+	var lines []string
+	bg := lipgloss.NewStyle()
+	if selected {
+		bg = bg.Background(m.Theme.SelectionBg)
+	}
+
+	prefix := "  "
+	if p.Active {
+		prefix = lipgloss.NewStyle().Foreground(m.Theme.Accent).Render("┃") + " "
+	}
+
+	// Line 1: status icon + title/agent + permission badge + right-aligned elapsed timer
+	icon := m.Icons.StatusIcon(p.State.Status)
+	if p.State.Status == state.StatusRunning {
+		icon = spinnerPulse[m.SpinnerFrame%len(spinnerPulse)]
+	}
+	iconStyled := bg.Foreground(m.Theme.StatusColor(p.State.Status, p.State.Attention)).Render(icon)
+
+	title := p.SessionTitle
+	titleColor := m.Theme.TextActive
+	if title == "" {
+		title = p.State.Agent.Label()
+		titleColor = m.Theme.AgentColor(p.State.Agent)
+	}
+	if !p.Active && p.State.Status == state.StatusIdle && p.SessionTitle != "" {
+		titleColor = m.Theme.TextMuted
+	}
+
+	badge := p.State.PermissionMode.Badge()
+	var badgeStyled string
+	badgeW := 0
+	if badge != "" {
+		badgeColor := m.Theme.BadgePlan
+		switch p.State.PermissionMode {
+		case state.PermBypassPermissions:
+			badgeColor = m.Theme.BadgeDanger
+		case state.PermAuto, state.PermAcceptEdits:
+			badgeColor = m.Theme.BadgeAuto
+		}
+		badgeStyled = " " + bg.Foreground(badgeColor).Bold(true).Render(badge)
+		badgeW = 1 + displayWidth(badge)
+	}
+
+	var elapsed string
+	if p.State.Status == state.StatusRunning && p.State.StartedAt > 0 {
+		elapsed = formatElapsed(m.Now().Unix() - p.State.StartedAt)
+	}
+	elapsedW := 0
+	var elapsedStyled string
+	if elapsed != "" {
+		elapsedW = 1 + displayWidth(elapsed)
+		elapsedStyled = " " + bg.Foreground(m.Theme.TextInactive).Render(elapsed)
+	}
+
+	// Prefix (2) + icon (displayWidth) + space (1) = left overhead
+	leftOverhead := 2 + displayWidth(icon) + 1
+	availTitle := width - leftOverhead - badgeW - elapsedW
+	if availTitle < 1 {
+		availTitle = 1
+	}
+	truncTitle := truncateWidth(title, availTitle)
+	titleStyled := bg.Foreground(titleColor).Bold(p.Active).Render(truncTitle)
+	usedW := leftOverhead + displayWidth(truncTitle) + badgeW + elapsedW
+	gap := width - usedW
+	if gap < 0 {
+		gap = 0
+	}
+	line1 := prefix + iconStyled + bg.Render(" ") + titleStyled + badgeStyled + bg.Render(strings.Repeat(" ", gap)) + elapsedStyled
+	lines = append(lines, line1)
+
+	indent := "    "
+	bodyW := width - len(indent)
+	if bodyW < 4 {
+		bodyW = 4
+	}
+
+	// Line 2: branch + listening ports (if any)
+	branchText := p.Branch
+	if branchText != "" && p.IsWorktree {
+		branchText = "+ " + branchText
+	}
+	portsText := formatPorts(p.Ports)
+	if branchText != "" || portsText != "" {
+		portsW := displayWidth(portsText)
+		availBranch := bodyW
+		if portsW > 0 {
+			availBranch = bodyW - portsW - 1
+		}
+		if availBranch < 0 {
+			availBranch = 0
+		}
+		bTrunc := truncateWidth(branchText, availBranch)
+		bGap := bodyW - displayWidth(bTrunc) - portsW
+		if bGap < 0 {
+			bGap = 0
+		}
+		branchLine := bg.Render(indent) +
+			bg.Foreground(m.Theme.Branch).Render(bTrunc) +
+			bg.Render(strings.Repeat(" ", bGap)) +
+			bg.Foreground(m.Theme.Port).Render(portsText)
+		lines = append(lines, branchLine)
+	}
+
+	// Task progress line (auto-dismissed 3s after completion when idle)
+	if p.Tasks != nil {
+		allDone := p.Tasks.Completed == len(p.Tasks.Tasks)
+		dismissed := allDone && p.State.Status != state.StatusRunning && m.Now().Unix()-p.Tasks.LastUpdated >= 3
+		if !dismissed {
+			var glyphs strings.Builder
+			for _, t := range p.Tasks.Tasks {
+				switch t.Status {
+				case "completed":
+					glyphs.WriteString("✔")
+				case "in_progress":
+					glyphs.WriteString("◼")
+				default:
+					glyphs.WriteString("◻")
+				}
+			}
+			prog := fmt.Sprintf("%s %d/%d", glyphs.String(), p.Tasks.Completed, len(p.Tasks.Tasks))
+			lines = append(lines, padRowLine(bg, indent, bg.Foreground(m.Theme.TaskProgress).Render(truncateWidth(prog, bodyW)), width))
+		}
+	}
+
+	// Subagent tree
+	for i, sa := range p.State.Subagents {
+		branchGlyph := "├"
+		if i == len(p.State.Subagents)-1 {
+			branchGlyph = "└"
+		}
+		idSuffix := ""
+		if len(sa.ID) >= 4 {
+			idSuffix = " #" + sa.ID[:4]
+		} else if sa.ID != "" {
+			idSuffix = " #" + sa.ID
+		}
+		saText := fmt.Sprintf("%s %s%s", branchGlyph, sa.Type, idSuffix)
+		lines = append(lines, padRowLine(bg, indent, bg.Foreground(m.Theme.Subagent).Render(truncateWidth(saText, bodyW)), width))
+	}
+
+	// Wait / error reason
+	if p.State.WaitReason != "" && (p.State.Status == state.StatusWaiting || p.State.Status == state.StatusError || p.State.Attention) {
+		reasonColor := m.Theme.WaitReason
+		if p.State.Status == state.StatusError {
+			reasonColor = m.Theme.StatusError
+		}
+		reason := hook.FormatWaitReason(p.State.WaitReason)
+		lines = append(lines, padRowLine(bg, indent, bg.Foreground(reasonColor).Render(truncateWidth(reason, bodyW)), width))
+	}
+
+	// Background shell hint
+	if p.State.BgCmd != "" {
+		bgText := "$ " + p.State.BgCmd
+		lines = append(lines, padRowLine(bg, indent, bg.Foreground(m.Theme.TextMuted).Render(truncateWidth(bgText, bodyW)), width))
+	}
+
+	// Prompt or compact response preview
+	switch {
+	case p.State.PromptSource == "response" && p.State.Prompt != "":
+		wrapped := wrapText(p.State.Prompt, bodyW-2, 2)
+		for i, wl := range wrapped {
+			if i == 0 {
+				styled := bg.Foreground(m.Theme.ResponseArrow).Render("▷ ") + bg.Foreground(m.Theme.ResponseText).Render(wl)
+				lines = append(lines, padRowLine(bg, indent, styled, width))
+			} else {
+				styled := bg.Foreground(m.Theme.ResponseText).Render("  " + wl)
+				lines = append(lines, padRowLine(bg, indent, styled, width))
+			}
+		}
+	case p.State.Prompt != "":
+		wrapped := wrapText(p.State.Prompt, bodyW, 3)
+		for _, wl := range wrapped {
+			lines = append(lines, padRowLine(bg, indent, bg.Foreground(m.Theme.TextMuted).Render(wl), width))
+		}
+	case p.State.Status == state.StatusIdle:
+		lines = append(lines, padRowLine(bg, indent, bg.Foreground(m.Theme.TextInactive).Render(truncateWidth("Waiting for prompt…", bodyW)), width))
+	}
+
+	return lines
+}
+
+func padRowLine(bg lipgloss.Style, indent, styledContent string, totalWidth int) string {
+	line := bg.Render(indent) + styledContent
+	w := lipgloss.Width(line)
+	if pad := totalWidth - w; pad > 0 {
+		line += bg.Render(strings.Repeat(" ", pad))
+	}
+	return line
+}
+
+func padRight(styled string, totalWidth int) string {
+	w := lipgloss.Width(styled)
+	if pad := totalWidth - w; pad > 0 {
+		return styled + strings.Repeat(" ", pad)
+	}
+	return styled
+}
