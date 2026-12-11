@@ -6,6 +6,7 @@ require (
 	charm.land/bubbletea/v2 v2.3.0
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/baum-ai/agentcmd v0.2.0
+	github.com/baum-ai/agentsessions v0.2.0
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/coder/websocket v1.8.16
 	github.com/fsnotify/fsnotify v1.10.1
@@ -13,7 +14,6 @@ require (
 	github.com/mattn/go-runewidth v0.0.32
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/spf13/cobra v1.10.2
-	modernc.org/sqlite v1.64.0
 )
 
 require (
@@ -41,5 +41,6 @@ require (
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
+	modernc.org/sqlite v1.64.0 // indirect
 	mvdan.cc/sh/v3 v3.14.1 // indirect
 )
