@@ -111,15 +111,26 @@ func ProbeRepo(ctx context.Context, dir string) RepoIdentity {
 
 // FetchStatus computes branch, ahead/behind, diff stats, file lists, and cached PR info for dir.
 func (p *Poller) FetchStatus(ctx context.Context, dir string) Status {
+	st, repoKey, needPR := p.FetchLocalStatus(ctx, dir)
+	if st.IsRepo && needPR {
+		st.PR = p.FetchPR(ctx, dir, repoKey, st.Branch)
+	}
+	return st
+}
+
+// FetchLocalStatus computes local git status (~15ms) without blocking on `gh pr view`.
+// If a fresh PR entry is already cached, st.PR is populated immediately; otherwise
+// needPR is true so callers can fetch PR info asynchronously via FetchPR.
+func (p *Poller) FetchLocalStatus(ctx context.Context, dir string) (st Status, repoKey string, needPR bool) {
 	if strings.TrimSpace(dir) == "" {
-		return Status{}
+		return Status{}, "", false
 	}
 	id := ProbeRepo(ctx, dir)
 	if id.Branch == "" {
-		return Status{}
+		return Status{}, "", false
 	}
 
-	st := Status{
+	st = Status{
 		Branch: id.Branch,
 		IsRepo: true,
 	}
@@ -153,8 +164,29 @@ func (p *Poller) FetchStatus(ctx context.Context, dir string) Status {
 	}
 	st.FilesCount = len(seenFiles)
 
-	st.PR = p.lookupPR(ctx, dir, id.GroupKey, st.Branch)
-	return st
+	if pr, cached := p.cachedPR(id.GroupKey, st.Branch); cached {
+		st.PR = pr
+		return st, id.GroupKey, false
+	}
+	return st, id.GroupKey, st.Branch != "" && st.Branch != "HEAD"
+}
+
+func (p *Poller) cachedPR(repoKey, branch string) (*PRInfo, bool) {
+	if p == nil || branch == "" || branch == "HEAD" {
+		return nil, true
+	}
+	cacheKey := repoKey + "\x00" + branch
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if entry, ok := p.prCache[cacheKey]; ok && time.Since(entry.fetchedAt) < p.prTTL {
+		return entry.pr, true
+	}
+	return nil, false
+}
+
+// FetchPR queries `gh pr view` for the branch and caches the result for prTTL.
+func (p *Poller) FetchPR(ctx context.Context, dir, repoKey, branch string) *PRInfo {
+	return p.lookupPR(ctx, dir, repoKey, branch)
 }
 
 // ParsePorcelain parses `git status --porcelain=v1` output into Staged, Unstaged, and Untracked slices.

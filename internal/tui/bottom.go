@@ -184,7 +184,13 @@ func (m *Model) renderActivityBody(width int) []string {
 }
 
 func (m *Model) renderGitBody(width int) []string {
-	st := m.GitStatus
+	if _, ok := m.selectedPane(); !ok {
+		return []string{centerMuted("No pane selected", width, m.Theme.TextInactive)}
+	}
+	st, loaded := m.currentGitStatus()
+	if !loaded {
+		return []string{centerMuted("Loading git status…", width, m.Theme.TextInactive)}
+	}
 	if !st.IsRepo {
 		return []string{centerMuted("Not a git repository", width, m.Theme.TextInactive)}
 	}

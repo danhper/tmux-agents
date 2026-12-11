@@ -140,8 +140,15 @@ type (
 		portsByPID map[int][]int
 	}
 	gitResultMsg struct {
+		dir     string
+		status  gitinfo.Status
+		repoKey string
+		needPR  bool
+	}
+	gitPRResultMsg struct {
 		dir    string
-		status gitinfo.Status
+		branch string
+		pr     *gitinfo.PRInfo
 	}
 	sessionsResultMsg struct {
 		titles map[string]string
@@ -181,6 +188,7 @@ type Model struct {
 	GitStatus    gitinfo.Status
 
 	tabByPane     map[string]BottomTab
+	gitByDir      map[string]gitinfo.Status
 	sessionTitles map[string]string
 	codexThreads  map[string]codexdaemon.Thread
 	portsByPID    map[int][]int
@@ -228,6 +236,7 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 		RepoFilter:    strings.TrimSpace(opts[tmux.OptSidebarRepoFilter]),
 		Focus:         FocusPanes,
 		tabByPane:     map[string]BottomTab{},
+		gitByDir:      map[string]gitinfo.Status{},
 		sessionTitles: map[string]string{},
 		codexThreads:  map[string]codexdaemon.Thread{},
 	}
@@ -352,6 +361,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.applySessionTitles()
 		m.restoreSelection(prevPaneID)
+		if m.ActiveTab() == TabGit {
+			if p, ok := m.selectedPane(); ok && p.Cwd != "" {
+				if _, cached := m.gitByDir[p.Cwd]; !cached {
+					return m, m.cmdPollGit()
+				}
+			}
+		}
 		return m, nil
 
 	case tickGitMsg:
@@ -363,8 +379,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case gitResultMsg:
+		if m.gitByDir == nil {
+			m.gitByDir = map[string]gitinfo.Status{}
+		}
+		m.gitByDir[msg.dir] = msg.status
 		if p, ok := m.selectedPane(); ok && p.Cwd == msg.dir {
 			m.GitStatus = msg.status
+		}
+		if msg.status.IsRepo && msg.needPR {
+			return m, m.cmdFetchPR(msg.dir, msg.repoKey, msg.status.Branch)
+		}
+		return m, nil
+
+	case gitPRResultMsg:
+		if st, ok := m.gitByDir[msg.dir]; ok && st.Branch == msg.branch {
+			st.PR = msg.pr
+			m.gitByDir[msg.dir] = st
+			if p, ok := m.selectedPane(); ok && p.Cwd == msg.dir {
+				m.GitStatus = st
+			}
 		}
 		return m, nil
 
@@ -1093,9 +1126,36 @@ func (m *Model) cmdPollGit() tea.Cmd {
 	dir := p.Cwd
 	poller := m.Git
 	return func() tea.Msg {
-		st := poller.FetchStatus(context.Background(), dir)
-		return gitResultMsg{dir: dir, status: st}
+		st, repoKey, needPR := poller.FetchLocalStatus(context.Background(), dir)
+		return gitResultMsg{dir: dir, status: st, repoKey: repoKey, needPR: needPR}
 	}
+}
+
+func (m *Model) cmdFetchPR(dir, repoKey, branch string) tea.Cmd {
+	if m.Git == nil || dir == "" || branch == "" {
+		return nil
+	}
+	poller := m.Git
+	return func() tea.Msg {
+		pr := poller.FetchPR(context.Background(), dir, repoKey, branch)
+		return gitPRResultMsg{dir: dir, branch: branch, pr: pr}
+	}
+}
+
+func (m *Model) currentGitStatus() (gitinfo.Status, bool) {
+	p, ok := m.selectedPane()
+	if !ok {
+		return gitinfo.Status{}, false
+	}
+	if p.Cwd != "" && m.gitByDir != nil {
+		if st, loaded := m.gitByDir[p.Cwd]; loaded {
+			return st, true
+		}
+	}
+	if m.GitStatus.IsRepo || m.Git == nil {
+		return m.GitStatus, true
+	}
+	return gitinfo.Status{}, false
 }
 
 func (m *Model) cmdScanSessions() tea.Cmd {

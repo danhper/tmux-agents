@@ -158,6 +158,41 @@ func TestGoldenRepoPopupAndNavigation(t *testing.T) {
 	}
 }
 
+func TestGitTabShowsLoadingBeforeFirstFetch(t *testing.T) {
+	m := makeTestModel(32, 16, []RepoGroup{
+		{
+			Key:  "/work/repo",
+			Name: "repo",
+			Panes: []PaneItem{
+				{
+					PaneID:   "%1",
+					Cwd:      "/work/repo",
+					RepoName: "repo",
+					State:    state.PaneState{Agent: state.AgentClaude, Status: state.StatusIdle},
+				},
+			},
+		},
+	})
+	m.Git = gitinfo.NewPoller()
+	m.gitByDir = map[string]gitinfo.Status{}
+	m.setActiveTab(TabGit)
+
+	before := ansi.Strip(m.RenderString())
+	if !strings.Contains(before, "Loading git status…") {
+		t.Fatalf("expected loading state before first fetch, got:\n%s", before)
+	}
+	if strings.Contains(before, "Not a git repository") {
+		t.Fatalf("should not show 'Not a git repository' while loading:\n%s", before)
+	}
+
+	// Once confirmed non-repo, show "Not a git repository".
+	m.Update(gitResultMsg{dir: "/work/repo", status: gitinfo.Status{IsRepo: false}})
+	after := ansi.Strip(m.RenderString())
+	if !strings.Contains(after, "Not a git repository") {
+		t.Fatalf("expected 'Not a git repository' once fetched, got:\n%s", after)
+	}
+}
+
 func TestSelectedPaneRowContinuousBackground(t *testing.T) {
 	m := makeTestModel(32, 12, nil)
 	lines := m.renderPaneRow(PaneItem{
