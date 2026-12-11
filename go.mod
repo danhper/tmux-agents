@@ -6,7 +6,7 @@ require (
 	charm.land/bubbletea/v2 v2.3.0
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/baum-ai/agentcmd v0.2.0
-	github.com/baum-ai/agentsessions v0.2.0
+	github.com/baum-ai/agentsessions v0.3.0
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/coder/websocket v1.8.16
 	github.com/fsnotify/fsnotify v1.10.1
