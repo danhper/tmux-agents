@@ -37,18 +37,35 @@ func TestAgySubagentMCPAndTranscriptTail(t *testing.T) {
 	if ev != nil {
 		t.Fatalf("expected subagent stop dropped, got %+v", ev)
 	}
-	// Subagent tool call kept with FromSubagent=true and MCP tool normalized.
+	// Subagent tool call kept with FromSubagent=true and MCP tool normalized (real agy toolCall envelope).
 	ev = a.Parse("activity-log", map[string]any{
 		"rootConversationId": "root-1",
 		"conversationId":     "child-2",
-		"toolName":           "call_mcp_tool",
-		"toolInput": map[string]any{
-			"ServerName": "linear",
-			"ToolName":   "get_issue",
+		"toolCall": map[string]any{
+			"id":   "call_1",
+			"name": "call_mcp_tool",
+			"args": map[string]any{
+				"ServerName": "linear",
+				"ToolName":   "get_issue",
+			},
 		},
 	})
 	if ev == nil || !ev.FromSubagent || ev.ToolName != "mcp__linear__get_issue" {
 		t.Fatalf("unexpected subagent MCP activity: %+v", ev)
+	}
+
+	// Standard agy run_command toolCall normalized to Bash + command.
+	ev = a.Parse("activity-log", map[string]any{
+		"rootConversationId": "root-1",
+		"conversationId":     "root-1",
+		"result":             "ok",
+		"toolCall": map[string]any{
+			"name": "run_command",
+			"args": map[string]any{"CommandLine": "go test ./..."},
+		},
+	})
+	if ev == nil || ev.FromSubagent || ev.ToolName != "Bash" || ev.ToolInput["command"] != "go test ./..." {
+		t.Fatalf("unexpected agy run_command activity: %+v", ev)
 	}
 
 	// Transcript tail stops at USER_INPUT so interrupted turn never leaks old reply.

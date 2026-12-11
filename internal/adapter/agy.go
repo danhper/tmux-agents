@@ -161,22 +161,33 @@ func (Agy) Parse(eventName string, input map[string]any) *AgentEvent {
 		base.LastMessage = lastMsg
 		return &base
 	case EventActivityLog:
-		rawName := firstNonEmpty(jsonStr(input, "toolName"), jsonStr(input, "tool_name"))
+		call := jsonMapField(input, "toolCall")
+		rawName := firstNonEmpty(jsonStr(call, "name"), jsonStr(input, "toolName"), jsonStr(input, "tool_name"))
 		if rawName == "" {
 			return nil
 		}
-		rawArgs := jsonMapField(input, "toolInput")
+		rawArgs := jsonMapField(call, "args")
+		if rawArgs == nil {
+			rawArgs = jsonMapField(input, "toolInput")
+		}
 		if rawArgs == nil {
 			rawArgs = jsonMapField(input, "tool_input")
 		}
 		toolName := normalizeAgyToolName(rawName, rawArgs)
+		resp := map[string]any{}
+		if res := firstNonNil(jsonAnyField(input, "result"), jsonAnyField(input, "toolResponse"), jsonAnyField(input, "tool_response")); res != nil {
+			resp["result"] = res
+		}
+		if errMsg := jsonStr(input, "error"); errMsg != "" {
+			resp["error"] = errMsg
+		}
 		return &AgentEvent{
 			Kind:         EventActivityLog,
 			Agent:        state.AgentAgy,
 			SessionID:    agySessionID(input),
 			ToolName:     toolName,
 			ToolInput:    normalizeAgyToolInput(toolName, rawArgs),
-			ToolResponse: firstNonNil(jsonAnyField(input, "toolResponse"), jsonAnyField(input, "tool_response")),
+			ToolResponse: resp,
 			FromSubagent: subagent,
 		}
 	default:
@@ -184,11 +195,13 @@ func (Agy) Parse(eventName string, input map[string]any) *AgentEvent {
 	}
 }
 
-func firstNonNil(a, b any) any {
-	if a != nil {
-		return a
+func firstNonNil(vals ...any) any {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
 	}
-	return b
+	return nil
 }
 
 func readAgyLastResponse(transcriptPath string) string {
