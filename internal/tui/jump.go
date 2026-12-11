@@ -33,12 +33,14 @@ type JumpItem struct {
 	RepoName    string
 	Branch      string
 
-	IsAgent   bool
-	Agent     state.AgentType
-	Status    state.PaneStatus
-	Attention bool
-	Title     string
-	Prompt    string
+	IsAgent        bool
+	Agent          state.AgentType
+	Status         state.PaneStatus
+	Attention      bool
+	Title          string
+	Prompt         string
+	PromptSource   string
+	LatestResponse string
 }
 
 type scoredJumpItem struct {
@@ -193,6 +195,8 @@ func LoadJumpItems(ctx context.Context, tc *tmux.Client, store *state.Store, sc 
 				}
 				item.Attention = ps.Attention
 				item.Prompt = ps.Prompt
+				item.PromptSource = ps.PromptSource
+				item.LatestResponse = ps.LatestResponse
 				if ps.SessionID != "" {
 					if th, ok := codexThreads[ps.SessionID]; ok && th.Name != "" {
 						item.Title = th.Name
@@ -560,8 +564,18 @@ func (m *JumpModel) RenderString() string {
 	// Row 1: divider
 	sep := lipgloss.NewStyle().Foreground(m.Theme.BorderInactive).Render(strings.Repeat("─", w))
 
-	// Footer: 2 lines (preview + key hints)
-	footerH := 2
+	// Preview pane height scales with popup height so the list always stays roomy.
+	previewLines := 1
+	switch {
+	case h >= 16:
+		previewLines = 5
+	case h >= 12:
+		previewLines = 3
+	case h >= 9:
+		previewLines = 2
+	}
+	// Footer: divider + previewLines + key hints
+	footerH := 1 + previewLines + 1
 	listH := max(h-2-footerH, 1)
 	m.rowYStart = 2
 
@@ -594,23 +608,80 @@ func (m *JumpModel) RenderString() string {
 		}
 	}
 
-	// Footer line 1: divider or selected pane detail (cwd / prompt)
-	var detail string
-	if len(m.Filtered) > 0 && m.Selected >= 0 && m.Selected < len(m.Filtered) {
-		sel := m.Filtered[m.Selected]
-		if sel.Prompt != "" {
-			detail = sel.Prompt
-		} else {
-			detail = sel.Cwd
-		}
-	}
-	lines = append(lines, padRight(" "+lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(truncateWidth(detail, w-2)), w))
+	// Footer: divider + multi-line preview + key hints
+	lines = append(lines, sep)
+	lines = append(lines, m.renderJumpPreview(w, previewLines)...)
 
-	// Footer line 2: key hints
 	hints := " ↑↓/C-n/p move · Enter jump · Esc cancel"
 	lines = append(lines, padRight(lipgloss.NewStyle().Foreground(m.Theme.BorderInactive).Render(truncateWidth(hints, w)), w))
 
 	return strings.Join(lines, "\n")
+}
+
+func (m *JumpModel) renderJumpPreview(width, maxLines int) []string {
+	out := make([]string, 0, maxLines)
+	if len(m.Filtered) == 0 || m.Selected < 0 || m.Selected >= len(m.Filtered) {
+		for len(out) < maxLines {
+			out = append(out, strings.Repeat(" ", width))
+		}
+		return out
+	}
+
+	sel := m.Filtered[m.Selected]
+	bodyW := max(width-2, 4)
+
+	// When we have >= 2 preview lines, lead with a compact path/location line.
+	if maxLines >= 2 && sel.Cwd != "" {
+		loc := shortenHomePath(sel.Cwd)
+		if sel.Branch != "" {
+			loc += "  " + sel.Branch
+		}
+		out = append(out, padRight(" "+lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(truncateWidth(loc, bodyW)), width))
+	}
+
+	rem := maxLines - len(out)
+	if rem > 0 {
+		if sel.PromptSource == "response" && (sel.LatestResponse != "" || sel.Prompt != "") {
+			text := sel.LatestResponse
+			if text == "" {
+				text = sel.Prompt
+			}
+			wrapped := wrapText(text, max(bodyW-2, 4), rem)
+			for i, wl := range wrapped {
+				if i == 0 {
+					styled := lipgloss.NewStyle().Foreground(m.Theme.ResponseArrow).Render("▷ ") +
+						lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(wl)
+					out = append(out, padRight(" "+styled, width))
+				} else {
+					out = append(out, padRight("   "+lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(wl), width))
+				}
+			}
+		} else if sel.Prompt != "" {
+			for _, wl := range wrapText(sel.Prompt, bodyW, rem) {
+				out = append(out, padRight(" "+lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(wl), width))
+			}
+		} else if len(out) == 0 && sel.Cwd != "" {
+			out = append(out, padRight(" "+lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(truncateWidth(shortenHomePath(sel.Cwd), bodyW)), width))
+		}
+	}
+
+	for len(out) < maxLines {
+		out = append(out, strings.Repeat(" ", width))
+	}
+	return out
+}
+
+func shortenHomePath(p string) string {
+	if strings.HasPrefix(p, "/home/") || strings.HasPrefix(p, "/Users/") {
+		parts := strings.SplitN(strings.TrimPrefix(p, "/"), "/", 3)
+		if len(parts) == 3 {
+			return "~/" + parts[2]
+		}
+		if len(parts) == 2 {
+			return "~"
+		}
+	}
+	return p
 }
 
 func (m *JumpModel) renderJumpRow(it JumpItem, width int, selected bool) string {

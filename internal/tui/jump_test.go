@@ -69,3 +69,31 @@ func TestJumpModelInteractionAndSelection(t *testing.T) {
 		t.Fatalf("expected Chosen %%1, got %+v", m.Chosen)
 	}
 }
+
+func TestJumpModelMultiLinePreview(t *testing.T) {
+	items := []JumpItem{
+		{
+			PaneID:         "%1",
+			RepoName:       "tmux-agents",
+			Branch:         "main",
+			Cwd:            "/home/daniel/workspace/organizations/danhper/tmux-agents",
+			Title:          "Rewrite Project In Go",
+			IsAgent:        true,
+			Agent:          state.AgentAgy,
+			Status:         state.StatusIdle,
+			PromptSource:   "response",
+			LatestResponse: "First sentence of a longer assistant response that wraps cleanly across multiple preview lines in the jump popup.",
+		},
+	}
+	m := NewJumpModel(items, nil)
+	m.Width = 50
+	m.Height = 18
+
+	plain := ansi.Strip(m.RenderString())
+	if !strings.Contains(plain, "~/workspace/organizations/danhper/tmux-agents") {
+		t.Fatalf("expected shortened cwd in preview, got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "▷ First sentence") || !strings.Contains(plain, "multiple preview") || !strings.Contains(plain, "lines in the jump popup.") {
+		t.Fatalf("expected multi-line wrapped response preview, got:\n%s", plain)
+	}
+}
