@@ -1,7 +1,9 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
+	"os"
 	"strings"
 	"testing"
 )
@@ -9,10 +11,15 @@ import (
 type fakeRunner struct {
 	responses map[string]string
 	calls     [][]string
+	onRun     func(args []string)
 }
 
 func (f *fakeRunner) Run(_ context.Context, args ...string) (string, error) {
-	f.calls = append(f.calls, append([]string(nil), args...))
+	cp := append([]string(nil), args...)
+	f.calls = append(f.calls, cp)
+	if f.onRun != nil {
+		f.onRun(cp)
+	}
 	key := strings.Join(args, " ")
 	if resp, ok := f.responses[key]; ok {
 		return resp, nil
@@ -144,5 +151,47 @@ func TestToggleInheritChecksPreviousWindow(t *testing.T) {
 	}
 	if !sawSplit {
 		t.Fatalf("expected split-window when previous window has sidebar, calls=%v", r.calls)
+	}
+}
+
+func TestInitSetsBinaryAndSourcesEmbeddedConfig(t *testing.T) {
+	if len(EmbeddedConfig) == 0 {
+		t.Fatal("expected non-empty EmbeddedConfig")
+	}
+
+	var sourcedPath string
+	var sourcedBytes []byte
+	r := &fakeRunner{
+		onRun: func(args []string) {
+			if len(args) == 2 && args[0] == "source-file" {
+				sourcedPath = args[1]
+				data, err := os.ReadFile(sourcedPath)
+				if err != nil {
+					t.Errorf("read temp config during source-file: %v", err)
+				}
+				sourcedBytes = data
+			}
+		},
+	}
+
+	c := &Client{Runner: r}
+	if err := c.Init(context.Background(), "/opt/bin/tmux-agents"); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	if len(r.calls) != 2 {
+		t.Fatalf("expected 2 tmux calls, got %d: %v", len(r.calls), r.calls)
+	}
+	if got := strings.Join(r.calls[0], " "); got != "set-option -g @agent_sidebar_bin /opt/bin/tmux-agents" {
+		t.Fatalf("unexpected first call: %q", got)
+	}
+	if r.calls[1][0] != "source-file" || sourcedPath == "" {
+		t.Fatalf("expected source-file call, got %v", r.calls[1])
+	}
+	if !bytes.Equal(sourcedBytes, EmbeddedConfig) {
+		t.Fatalf("sourced config did not match EmbeddedConfig")
+	}
+	if _, err := os.Stat(sourcedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp config %s to be removed after Init, stat err=%v", sourcedPath, err)
 	}
 }

@@ -75,6 +75,7 @@ func NewRootCmd(streams IO) *cobra.Command {
 
 	root.AddCommand(
 		newVersionCmd(streams),
+		newInitCmd(streams),
 		newHookCmd(streams),
 		newSetupCmd(streams),
 		newToggleCmd(streams),
@@ -122,6 +123,27 @@ func newVersionCmd(streams IO) *cobra.Command {
 			fmt.Fprintln(streams.Out, ResolvedVersion())
 		},
 	}
+}
+
+func newInitCmd(streams IO) *cobra.Command {
+	var printOnly bool
+	var binaryFlag string
+
+	cmd := &cobra.Command{
+		Use:   "init",
+		Short: "Load tmux-agents keybindings, options, and hooks into tmux",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if printOnly {
+				_, err := streams.Out.Write(tmux.EmbeddedConfig)
+				return err
+			}
+			return tmux.NewClient().Init(cmd.Context(), binaryFlag)
+		},
+	}
+	cmd.Flags().BoolVar(&printOnly, "print", false, "Print the embedded tmux configuration without loading it into tmux")
+	cmd.Flags().StringVar(&binaryFlag, "binary", "", "Binary path to store in @agent_sidebar_bin (default: current executable)")
+	return cmd
 }
 
 func newHookCmd(streams IO) *cobra.Command {
