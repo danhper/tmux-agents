@@ -21,6 +21,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/theme"
 	"github.com/danhper/tmux-agents/internal/tmux"
 	"github.com/danhper/tmux-agents/internal/update"
+	"github.com/danhper/tmux-agents/internal/usage"
 )
 
 // StatusFilter filters displayed agent panes by operational state.
@@ -78,13 +79,45 @@ const (
 	FocusBottom
 )
 
-// BottomTab selects between Activity and Git panels.
+// BottomTab selects between Activity, Git, and Usage panels.
 type BottomTab int
 
 const (
 	TabActivity BottomTab = iota
 	TabGit
+	TabUsage
 )
+
+func parseBottomTabs(raw string) []BottomTab {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []BottomTab{TabActivity, TabGit, TabUsage}
+	}
+	var out []BottomTab
+	seen := map[BottomTab]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		var tab BottomTab
+		ok := true
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "activity", "act":
+			tab = TabActivity
+		case "git":
+			tab = TabGit
+		case "usage", "plan", "quota":
+			tab = TabUsage
+		default:
+			ok = false
+		}
+		if ok && !seen[tab] {
+			seen[tab] = true
+			out = append(out, tab)
+		}
+	}
+	if len(out) == 0 {
+		return []BottomTab{TabActivity, TabGit, TabUsage}
+	}
+	return out
+}
 
 // PopupMode tracks any active modal/dropdown overlay.
 type PopupMode int
@@ -133,6 +166,7 @@ type (
 	tickGitMsg       struct{}
 	tickSessionsMsg  struct{}
 	tickCodexMsg     struct{}
+	tickUsageMsg     struct{}
 	tickUpdateMsg    struct{}
 	fsChangedMsg     struct{}
 	sigUSR1Msg       struct{}
@@ -163,6 +197,9 @@ type (
 	codexResultMsg struct {
 		threads map[string]codexdaemon.Thread
 	}
+	usageResultMsg struct {
+		snapshot usage.Snapshot
+	}
 	updateResultMsg struct {
 		latestVersion string
 	}
@@ -174,6 +211,7 @@ type Model struct {
 	Tmux            *tmux.Client
 	Git             *gitinfo.Poller
 	Sessions        *sessions.Scanner
+	Usage           *usage.Poller
 	Theme           theme.ColorTheme
 	Icons           theme.StatusIcons
 	Version         string
@@ -186,18 +224,21 @@ type Model struct {
 	Width        int
 	Height       int
 	BottomHeight int
+	BottomTabs   []BottomTab
 
-	Groups       []RepoGroup
-	StatusFilter StatusFilter
-	RepoFilter   string
-	Focus        Focus
-	SelectedIdx  int
-	PaneScroll   int
-	BottomScroll int
-	SpinnerFrame int
-	Popup        PopupMode
-	RepoPopupIdx int
-	GitStatus    gitinfo.Status
+	Groups        []RepoGroup
+	StatusFilter  StatusFilter
+	RepoFilter    string
+	Focus         Focus
+	SelectedIdx   int
+	PaneScroll    int
+	BottomScroll  int
+	SpinnerFrame  int
+	Popup         PopupMode
+	RepoPopupIdx  int
+	GitStatus     gitinfo.Status
+	UsageConfig   usage.Config
+	UsageSnapshot usage.Snapshot
 
 	tabByPane        map[string]BottomTab
 	gitByDir         map[string]gitinfo.Status
@@ -205,6 +246,8 @@ type Model struct {
 	codexThreads     map[string]codexdaemon.Thread
 	portsByPID       map[int][]int
 	procSnap         *proc.Snapshot
+	usageOpts        map[string]string
+	usageLoaded      bool
 	sidebarFocused   bool
 	lastActivePaneID string
 	activePaneID     string
@@ -237,11 +280,22 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 			bottomH = n
 		}
 	}
+	bottomTabs := parseBottomTabs(opts[tmux.OptSidebarBottomTabs])
+	usageCfg := usage.LoadConfig(usage.LoadOptions{
+		TmuxOptions: opts,
+	})
+	var usagePoller *usage.Poller
+	if slices.Contains(bottomTabs, TabUsage) {
+		usagePoller = usage.NewPoller(usageCfg.RefreshInterval, version)
+	}
 	m := &Model{
 		Store:         store,
 		Tmux:          tc,
 		Git:           gitinfo.NewPoller(),
 		Sessions:      sessions.NewScanner(),
+		Usage:         usagePoller,
+		UsageConfig:   usageCfg,
+		usageOpts:     opts,
 		Theme:         theme.ColorsFromOptions(opts),
 		Icons:         theme.IconsFromOptions(opts),
 		Version:       version,
@@ -250,6 +304,7 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 		Width:         32,
 		Height:        30,
 		BottomHeight:  bottomH,
+		BottomTabs:    bottomTabs,
 		StatusFilter:  parseStatusFilter(opts[tmux.OptSidebarFilter]),
 		RepoFilter:    strings.TrimSpace(opts[tmux.OptSidebarRepoFilter]),
 		Focus:         FocusPanes,
@@ -315,6 +370,12 @@ func (m *Model) Init() tea.Cmd {
 	}
 	if m.watcher != nil {
 		cmds = append(cmds, waitForFS(m.watcher.Events()))
+	}
+	if m.Usage != nil && m.hasBottomTab(TabUsage) {
+		cmds = append(cmds,
+			m.cmdPollUsage(false),
+			tea.Tick(m.usageInterval(), func(time.Time) tea.Msg { return tickUsageMsg{} }),
+		)
 	}
 	if m.UpdateChecker != nil {
 		cmds = append(cmds,
@@ -434,6 +495,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.restoreSelection(prevPaneID)
 		}
 		m.hasRefreshed = true
+		if _, hasPane := m.selectedPane(); !hasPane {
+			key := m.noAgentTabKey()
+			if _, chosen := m.tabByPane[key]; !chosen {
+				if dir, ok := m.bottomGitDir(); ok && dir != "" {
+					if st, cached := m.gitByDir[dir]; cached {
+						m.resolveNoAgentDefaultTab(st)
+					} else {
+						return m, m.cmdPollGit()
+					}
+				}
+			}
+		}
 		if m.ActiveTab() == TabGit {
 			if dir, ok := m.bottomGitDir(); ok && dir != "" {
 				if _, cached := m.gitByDir[dir]; !cached {
@@ -458,9 +531,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.gitByDir[msg.dir] = msg.status
 		if dir, ok := m.bottomGitDir(); ok && dir == msg.dir {
 			m.GitStatus = msg.status
+			m.resolveNoAgentDefaultTab(msg.status)
 		}
+		var cmds []tea.Cmd
 		if msg.status.IsRepo && msg.needPR {
-			return m, m.cmdFetchPR(msg.dir, msg.repoKey, msg.status.Branch)
+			cmds = append(cmds, m.cmdFetchPR(msg.dir, msg.repoKey, msg.status.Branch))
+		}
+		if m.ActiveTab() == TabUsage && m.Usage != nil && !m.usageLoaded {
+			cmds = append(cmds, m.cmdPollUsage(false))
+		}
+		if len(cmds) > 0 {
+			return m, tea.Batch(cmds...)
 		}
 		return m, nil
 
@@ -511,6 +592,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case codexResultMsg:
 		m.codexThreads = msg.threads
 		return m, m.cmdRefresh(false)
+
+	case tickUsageMsg:
+		if m.Usage == nil || !m.hasBottomTab(TabUsage) {
+			return m, nil
+		}
+		return m, tea.Batch(
+			m.cmdPollUsage(false),
+			tea.Tick(m.usageInterval(), func(time.Time) tea.Msg { return tickUsageMsg{} }),
+		)
+
+	case usageResultMsg:
+		m.UsageSnapshot = msg.snapshot
+		m.usageLoaded = true
+		return m, nil
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
@@ -573,9 +668,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "shift+tab":
-		m.toggleBottomTab()
-		if m.ActiveTab() == TabGit {
-			return m, m.cmdPollGit()
+		m.cycleBottomTab(1)
+		return m, m.cmdForActiveBottomTab()
+
+	case "R":
+		if m.ActiveTab() == TabUsage && m.Usage != nil {
+			return m, m.cmdPollUsage(true)
 		}
 		return m, nil
 
@@ -652,6 +750,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.SelectedIdx = 0
 			m.PaneScroll = 0
 			m.persistFilterOptions()
+		} else if m.Focus == FocusBottom {
+			m.cycleBottomTab(-1)
+			return m, m.cmdForActiveBottomTab()
 		}
 		return m, nil
 
@@ -661,6 +762,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.SelectedIdx = 0
 			m.PaneScroll = 0
 			m.persistFilterOptions()
+		} else if m.Focus == FocusBottom {
+			m.cycleBottomTab(1)
+			return m, m.cmdForActiveBottomTab()
 		}
 		return m, nil
 
@@ -732,15 +836,10 @@ func (m *Model) handleMouseClick(ev tea.Mouse) (tea.Model, tea.Cmd) {
 
 	// Bottom tab header click.
 	if m.effectiveBottomHeight() > 0 && ev.Y == m.bottomHits.y {
-		if ev.X >= m.bottomHits.actStart && ev.X < m.bottomHits.actEnd {
-			m.setActiveTab(TabActivity)
+		if tab, ok := m.bottomHits.tabAt(ev.X); ok {
+			m.setActiveTab(tab)
 			m.Focus = FocusBottom
-			return m, nil
-		}
-		if ev.X >= m.bottomHits.gitStart && ev.X < m.bottomHits.gitEnd {
-			m.setActiveTab(TabGit)
-			m.Focus = FocusBottom
-			return m, m.cmdPollGit()
+			return m, m.cmdForActiveBottomTab()
 		}
 	}
 
@@ -1041,23 +1140,85 @@ func (m *Model) bottomGitDir() (string, bool) {
 	return "", false
 }
 
-func (m *Model) ActiveTab() BottomTab {
-	if p, ok := m.selectedPane(); ok {
-		if tab, exists := m.tabByPane[p.PaneID]; exists {
-			return tab
-		}
-		if p.State.Agent != state.AgentUnknown {
+func (m *Model) visibleBottomTabs() []BottomTab {
+	if len(m.BottomTabs) == 0 {
+		return []BottomTab{TabActivity, TabGit, TabUsage}
+	}
+	return m.BottomTabs
+}
+
+func (m *Model) hasBottomTab(tab BottomTab) bool {
+	return slices.Contains(m.visibleBottomTabs(), tab)
+}
+
+func isGitDirty(st gitinfo.Status) bool {
+	return st.IsRepo && (st.FilesCount > 0 ||
+		st.Insertions > 0 ||
+		st.Deletions > 0 ||
+		len(st.Staged) > 0 ||
+		len(st.Unstaged) > 0 ||
+		len(st.Untracked) > 0)
+}
+
+func (m *Model) resolveNoAgentDefaultTab(st gitinfo.Status) {
+	if _, ok := m.selectedPane(); ok {
+		return
+	}
+	key := m.noAgentTabKey()
+	if m.tabByPane == nil {
+		m.tabByPane = map[string]BottomTab{}
+	}
+	if _, exists := m.tabByPane[key]; exists {
+		return
+	}
+	if !isGitDirty(st) && m.hasBottomTab(TabUsage) {
+		m.tabByPane[key] = TabUsage
+		return
+	}
+	if m.hasBottomTab(TabGit) {
+		m.tabByPane[key] = TabGit
+		return
+	}
+	m.tabByPane[key] = m.visibleBottomTabs()[0]
+}
+
+func (m *Model) defaultBottomTab(hasAgent bool) BottomTab {
+	tabs := m.visibleBottomTabs()
+	if hasAgent {
+		if slices.Contains(tabs, TabActivity) {
 			return TabActivity
 		}
+		if slices.Contains(tabs, TabGit) {
+			return TabGit
+		}
+		return tabs[0]
+	}
+	if st, loaded := m.currentGitStatus(); loaded && !isGitDirty(st) && slices.Contains(tabs, TabUsage) {
+		return TabUsage
+	}
+	if slices.Contains(tabs, TabGit) {
 		return TabGit
 	}
-	if tab, exists := m.tabByPane[m.noAgentTabKey()]; exists {
+	return tabs[0]
+}
+
+func (m *Model) ActiveTab() BottomTab {
+	if p, ok := m.selectedPane(); ok {
+		if tab, exists := m.tabByPane[p.PaneID]; exists && m.hasBottomTab(tab) {
+			return tab
+		}
+		return m.defaultBottomTab(p.State.Agent != state.AgentUnknown)
+	}
+	if tab, exists := m.tabByPane[m.noAgentTabKey()]; exists && m.hasBottomTab(tab) {
 		return tab
 	}
-	return TabGit
+	return m.defaultBottomTab(false)
 }
 
 func (m *Model) setActiveTab(tab BottomTab) {
+	if !m.hasBottomTab(tab) {
+		return
+	}
 	if m.tabByPane == nil {
 		m.tabByPane = map[string]BottomTab{}
 	}
@@ -1071,10 +1232,78 @@ func (m *Model) setActiveTab(tab BottomTab) {
 }
 
 func (m *Model) toggleBottomTab() {
-	if m.ActiveTab() == TabActivity {
-		m.setActiveTab(TabGit)
-	} else {
-		m.setActiveTab(TabActivity)
+	m.cycleBottomTab(1)
+}
+
+func (m *Model) cycleBottomTab(delta int) {
+	tabs := m.visibleBottomTabs()
+	if len(tabs) <= 1 {
+		return
+	}
+	cur := m.ActiveTab()
+	idx := 0
+	for i, t := range tabs {
+		if t == cur {
+			idx = i
+			break
+		}
+	}
+	next := (idx + delta%len(tabs) + len(tabs)) % len(tabs)
+	m.setActiveTab(tabs[next])
+}
+
+func (m *Model) cmdForActiveBottomTab() tea.Cmd {
+	switch m.ActiveTab() {
+	case TabGit:
+		return m.cmdPollGit()
+	case TabUsage:
+		if m.Usage != nil && !m.usageLoaded {
+			return m.cmdPollUsage(false)
+		}
+	}
+	return nil
+}
+
+func (m *Model) usageInterval() time.Duration {
+	if m.UsageConfig.RefreshInterval >= usage.MinRefreshInterval {
+		return m.UsageConfig.RefreshInterval
+	}
+	return usage.DefaultRefreshInterval
+}
+
+func (m *Model) cmdPollUsage(force bool) tea.Cmd {
+	poller := m.Usage
+	if poller == nil {
+		return nil
+	}
+	store := m.Store
+	opts := m.usageOpts
+	baseCfg := m.UsageConfig
+	return func() tea.Msg {
+		accounts := baseCfg.Accounts
+		if store != nil || opts != nil {
+			var extraClaude, extraCodex []string
+			if store != nil {
+				if all, err := store.ReadAllPanes(); err == nil {
+					for _, ps := range all {
+						if ps.ClaudeConfigDir != "" {
+							extraClaude = append(extraClaude, ps.ClaudeConfigDir)
+						}
+						if ps.CodexHome != "" {
+							extraCodex = append(extraCodex, ps.CodexHome)
+						}
+					}
+				}
+			}
+			cfg := usage.LoadConfig(usage.LoadOptions{
+				TmuxOptions:     opts,
+				ExtraClaudeDirs: extraClaude,
+				ExtraCodexDirs:  extraCodex,
+			})
+			accounts = cfg.Accounts
+		}
+		snap := poller.Fetch(context.Background(), accounts, force)
+		return usageResultMsg{snapshot: snap}
 	}
 }
 

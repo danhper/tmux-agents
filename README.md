@@ -12,9 +12,10 @@ A fast, pure-Go (`CGO_ENABLED=0`) tmux sidebar TUI that monitors AI coding agent
   - **OpenCode 2.5+**: embedded TUI plugin (`//go:embed`) running per-pane so shared OpenCode servers still map cleanly to panes.
   - **Cursor**: observation hooks, Claude-replay filtering, and **session titles from both Cursor IDE `state.vscdb` and Cursor CLI JSONL transcripts**.
   - **Antigravity (`agy`)**: subagent filtering, MCP tool naming (`mcp__<server>__<tool>`), transcript tail response previews, and `conversation_summaries.db` titles (including Orca session containers).
-- **Rich Activity & Git inspection**:
+- **Rich Activity, Git, & Plan Usage inspection**:
   - Shell commands (`Bash`, `run_command`, `shell`) are enriched with semantic effect tags (`[rm]`, `[git]`, `[net]`, `[pkg]`, `[write]`) via [`github.com/baum-ai/agentcmd`](https://github.com/baum-ai/agentcmd).
   - Listening TCP ports per pane (`:3000, 5173`), git worktree grouping, `↑ahead ↓behind`, clickable OSC 8 `#PR` links, and desktop notifications (`notify-send` / `osascript`) with 120s cooldown & run-scoped dedup.
+  - **Plan Usage tab** across all 5 harnesses (**Claude Code**, **Codex**, **Antigravity**, **Cursor**, and **OpenCode**) with multi-account auto-discovery, shared disk caching, and configurable tab/account visibility.
 
 ## Installation
 
@@ -92,13 +93,68 @@ CLAUDE_CONFIG_DIR=~/.claude.personal tmux-agents setup claude --install
 
 Run `tmux-agents setup` with no arguments to print the full JSON manifest, or `tmux-agents setup <agent>` to inspect the snippet without writing files.
 
+## Plan Usage & Bottom Panel Configuration
+
+The bottom panel displays `Activity`, `Git`, and `Usage` tabs by default. Both which bottom tabs appear and which harnesses/accounts are tracked in `Usage` are configurable.
+
+### Tmux Options
+
+```tmux
+# Choose which bottom panel tabs to show and their order (default: activity,git,usage)
+set -g @sidebar_bottom_tabs 'activity,git,usage'
+
+# Choose which harnesses/accounts to show in the Usage tab (default: auto-discover all)
+# Supports harness names, harness:label, inline harness:label=path, and !exclusions:
+set -g @sidebar_usage_accounts 'claude:default,claude:personal,codex,agy,!cursor'
+
+# Polling interval in seconds (default: 120, min: 30; cached across windows)
+set -g @sidebar_usage_interval '120'
+```
+
+### Multi-Account Config (`~/.config/tmux-agents/usage.toml`)
+
+By default, `tmux-agents` auto-discovers accounts across `~/.claude*`, `~/.codex*`, `~/.cursor*` (and Cursor IDE `state.vscdb`), `~/.local/share/opencode/auth.json` (Anthropic, OpenAI, and GitHub Copilot OAuth entries), and `agy` (`agy usage --json`).
+
+For custom account labels, extra environments (e.g. multiple `agy` profiles), or disabling auto-discovery, create `~/.config/tmux-agents/usage.toml` (or set `@sidebar_usage_config`):
+
+```toml
+auto_discover = true
+refresh_seconds = 120
+show = ["claude:work", "claude:personal", "codex", "agy"]
+# hide = ["cursor"]
+
+[[accounts]]
+harness = "claude"
+label = "work"
+config_dir = "~/.claude"
+
+[[accounts]]
+harness = "claude"
+label = "personal"
+config_dir = "~/.claude.personal"
+
+[[accounts]]
+harness = "agy"
+label = "work"
+env = { HOME = "/Users/you/.agy-work" }
+```
+
+Inspect resolved accounts or fetch current quotas from the CLI:
+
+```bash
+tmux-agents usage --list
+tmux-agents usage
+tmux-agents usage --refresh --json
+```
+
 ## Keybindings (Sidebar TUI)
 
 - `j` / `k` / `↑` / `↓` / `Ctrl-n` / `Ctrl-p`: navigate Filter bar ↔ Panes ↔ Bottom panel
 - `Enter`: jump tmux client/window/pane to selected agent
 - `Tab`: cycle status filter (`All`, `Running`, `Background`, `Waiting`, `Idle`, `Error`)
 - `r`: open repository filter popup
-- `Shift-Tab`: toggle bottom `Activity` / `Git` tab
+- `Shift-Tab`: cycle bottom `Activity` / `Git` / `Usage` tabs (also `h` / `l` when bottom panel is focused)
+- `R`: force-refresh plan usage when the `Usage` tab is active
 - `Esc`: return focus to panes / close popup
 - Mouse: click filter pills, repo dropdown, pane rows, bottom tab titles, or scroll with wheel
 

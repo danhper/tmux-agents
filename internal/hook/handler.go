@@ -97,12 +97,15 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 
 	notifyCfg := loadNotifyConfig(ctx, env)
 	claudeCfgDir := ""
+	codexHome := ""
 	if ad.Agent() == state.AgentClaude {
 		claudeCfgDir = strings.TrimSpace(env.Getenv("CLAUDE_CONFIG_DIR"))
+	} else if ad.Agent() == state.AgentCodex {
+		codexHome = strings.TrimSpace(env.Getenv("CODEX_HOME"))
 	}
 
 	for _, paneID := range targetPanes {
-		applyEvent(ctx, env, paneID, ev, claudeCfgDir, notifyCfg)
+		applyEvent(ctx, env, paneID, ev, claudeCfgDir, codexHome, notifyCfg)
 	}
 
 	writeAgyOK()
@@ -186,7 +189,7 @@ func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string
 	return nil, false
 }
 
-func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEvent, claudeCfgDir string, notifyCfg notify.Config) {
+func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEvent, claudeCfgDir, codexHome string, notifyCfg notify.Config) {
 	now := env.Now().Unix()
 
 	switch ev.Kind {
@@ -270,7 +273,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 	var notifyTitle, notifyBody string
 	updated, err := env.Store.UpdatePane(paneID, func(p *state.PaneState) {
 		if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop {
-			updateMeta(p, ev, resolvedCwd, claudeCfgDir)
+			updateMeta(p, ev, resolvedCwd, claudeCfgDir, codexHome)
 		} else if p.Agent == state.AgentUnknown && ev.Agent != state.AgentUnknown {
 			p.Agent = ev.Agent
 		}
@@ -478,7 +481,7 @@ func upsertSubagent(p *state.PaneState, id, agentType string, now int64) {
 	}
 }
 
-func updateMeta(p *state.PaneState, ev *adapter.AgentEvent, resolvedCwd, claudeCfgDir string) {
+func updateMeta(p *state.PaneState, ev *adapter.AgentEvent, resolvedCwd, claudeCfgDir, codexHome string) {
 	if ev.Agent != state.AgentUnknown {
 		p.Agent = ev.Agent
 	}
@@ -499,6 +502,9 @@ func updateMeta(p *state.PaneState, ev *adapter.AgentEvent, resolvedCwd, claudeC
 	}
 	if claudeCfgDir != "" {
 		p.ClaudeConfigDir = claudeCfgDir
+	}
+	if codexHome != "" {
+		p.CodexHome = codexHome
 	}
 }
 
