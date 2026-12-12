@@ -95,7 +95,27 @@ build_from_source() {
     (cd "$PLUGIN_DIR" && CGO_ENABLED=0 go build -o "$LOCAL_BIN" ./cmd/tmux-agents)
 }
 
-WANT_VERSION="$(tmux show-option -gqv @tmux_agents_version 2>/dev/null || true)"
+semver_lt() {
+    local a="${1#v}" b="${2#v}"
+    a="${a%%+*}"
+    b="${b%%+*}"
+    local a_core="${a%%-*}" b_core="${b%%-*}"
+    local a_pre="" b_pre=""
+    [[ "$a" == *-* ]] && a_pre="${a#*-}"
+    [[ "$b" == *-* ]] && b_pre="${b#*-}"
+    local a1 a2 a3 b1 b2 b3
+    IFS='.' read -r a1 a2 a3 <<< "$a_core"
+    IFS='.' read -r b1 b2 b3 <<< "$b_core"
+    [[ "$a1" =~ ^[0-9]+$ && "$a2" =~ ^[0-9]+$ && "$a3" =~ ^[0-9]+$ ]] || return 0
+    [[ "$b1" =~ ^[0-9]+$ && "$b2" =~ ^[0-9]+$ && "$b3" =~ ^[0-9]+$ ]] || return 1
+    if (( a1 != b1 )); then (( a1 < b1 )); return; fi
+    if (( a2 != b2 )); then (( a2 < b2 )); return; fi
+    if (( a3 != b3 )); then (( a3 < b3 )); return; fi
+    [[ -n "$a_pre" && -z "$b_pre" ]]
+}
+
+PINNED_VERSION="$(tmux show-option -gqv @tmux_agents_version 2>/dev/null || true)"
+WANT_VERSION="$PINNED_VERSION"
 if [[ -z "$WANT_VERSION" && -f "$PLUGIN_DIR/VERSION" ]]; then
     WANT_VERSION="$(tr -d '[:space:]' < "$PLUGIN_DIR/VERSION")"
 fi
@@ -104,7 +124,11 @@ SIDEBAR_BINARY=""
 if [[ -x "$LOCAL_BIN" ]]; then
     if [[ -n "$WANT_VERSION" && "$WANT_VERSION" != "latest" ]]; then
         INSTALLED_VERSION="$("$LOCAL_BIN" version 2>/dev/null || true)"
-        if [[ "$INSTALLED_VERSION" != "$WANT_VERSION" ]]; then
+        if [[ -n "$PINNED_VERSION" ]]; then
+            if [[ "$INSTALLED_VERSION" != "$WANT_VERSION" ]]; then
+                download_release "$WANT_VERSION" || true
+            fi
+        elif semver_lt "$INSTALLED_VERSION" "$WANT_VERSION"; then
             download_release "$WANT_VERSION" || true
         fi
     fi

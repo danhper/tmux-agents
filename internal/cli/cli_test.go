@@ -3,10 +3,15 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/danhper/tmux-agents/internal/state"
+	"github.com/danhper/tmux-agents/internal/update"
 )
 
 func TestCLIVersionSetupAndSetStatus(t *testing.T) {
@@ -61,5 +66,47 @@ func TestCLIVersionSetupAndSetStatus(t *testing.T) {
 	run("set-status", "clear")
 	if ps, _ := st.ReadPane("%42"); ps != nil {
 		t.Fatalf("expected cleared pane, got %+v", ps)
+	}
+}
+
+func TestCLISelfUpdateDryRun(t *testing.T) {
+	archiveName := fmt.Sprintf("tmux-agents-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/danhper/tmux-agents/releases/latest" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(update.Release{
+			TagName: "v9.9.9",
+			HTMLURL: "https://github.com/danhper/tmux-agents/releases/tag/v9.9.9",
+			Assets: []update.Asset{
+				{Name: archiveName, BrowserDownloadURL: "https://example.invalid/" + archiveName},
+				{Name: "checksums.txt", BrowserDownloadURL: "https://example.invalid/checksums.txt"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	var out, errOut bytes.Buffer
+	cmd := NewRootCmd(IO{
+		In:     strings.NewReader(""),
+		Out:    &out,
+		ErrOut: &errOut,
+		Getenv: func(k string) string {
+			if k == "TMUX_AGENTS_UPDATE_API_URL" {
+				return srv.URL
+			}
+			return ""
+		},
+	})
+	cmd.SetArgs([]string{"self-update", "--dry-run", "--binary", "/tmp/fake-tmux-agents"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("self-update --dry-run failed: %v (stderr=%s)", err, errOut.String())
+	}
+	got := out.String()
+	for _, want := range []string{"v9.9.9", archiveName, "/tmp/fake-tmux-agents", "Dry run:"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in dry-run output:\n%s", want, got)
+		}
 	}
 }
