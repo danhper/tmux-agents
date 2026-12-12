@@ -91,3 +91,12 @@ jobs:
             fi
             gh release create "${TAG}" dist/* "${args[@]}"
           fi
+
+  sync-plugin:
+    needs: release
+    if: "!contains(github.ref_name, '-')"
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sync-plugin.yml
+    with:
+      version: ${{ github.ref_name }}

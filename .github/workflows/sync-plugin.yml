@@ -1,0 +1,99 @@
+name: Sync Plugin Branch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tmux-agents.tmux"
+      - "LICENSE"
+      - ".github/workflows/sync-plugin.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to pin in VERSION (e.g. v0.1.0); leave blank to keep existing"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        description: "Release tag to pin in VERSION"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-plugin
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync lightweight orphan plugin branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          WORK="$(mktemp -d)"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$WORK" "$STAGE"' EXIT
+
+          cp tmux-agents.tmux LICENSE "$STAGE/"
+          chmod +x "$STAGE/tmux-agents.tmux"
+          printf 'bin/\n' > "$STAGE/.gitignore"
+          cat > "$STAGE/README.md" <<'EOF'
+          # tmux-agents (TPM plugin branch)
+
+          Lightweight branch containing only the TPM bootstrap script for [`danhper/tmux-agents`](https://github.com/danhper/tmux-agents).
+
+          Install with TPM in `~/.tmux.conf`:
+
+          ```tmux
+          set -g @plugin 'danhper/tmux-agents#plugin'
+          ```
+
+          On load, `tmux-agents.tmux` uses an existing `tmux-agents` binary or downloads the matching prebuilt release archive (verified with `checksums.txt`) and runs `tmux-agents init`.
+          EOF
+
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$WORK" init -q
+          git -C "$WORK" remote add origin "$REMOTE_URL"
+          git -C "$WORK" config user.name "github-actions[bot]"
+          git -C "$WORK" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git -C "$WORK" ls-remote --exit-code --heads origin plugin >/dev/null 2>&1; then
+            git -C "$WORK" fetch -q origin plugin
+            git -C "$WORK" checkout -q -b plugin FETCH_HEAD
+            if [[ -z "${INPUT_VERSION}" && -f "$WORK/VERSION" ]]; then
+              cp "$WORK/VERSION" "$STAGE/VERSION"
+            fi
+            git -C "$WORK" rm -rfq --ignore-unmatch .
+          else
+            git -C "$WORK" checkout -q --orphan plugin
+          fi
+
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            printf '%s\n' "${INPUT_VERSION}" > "$STAGE/VERSION"
+          fi
+
+          cp -a "$STAGE/." "$WORK/"
+          git -C "$WORK" add -A
+
+          if git -C "$WORK" diff --cached --quiet; then
+            echo "plugin branch is already up to date."
+            exit 0
+          fi
+
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            MSG="Sync plugin branch for ${INPUT_VERSION}"
+          else
+            MSG="Sync plugin branch from ${GITHUB_SHA::7}"
+          fi
+          git -C "$WORK" commit -q -m "$MSG"
+          git -C "$WORK" push origin HEAD:refs/heads/plugin

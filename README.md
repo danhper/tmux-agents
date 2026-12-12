@@ -18,21 +18,45 @@ A fast, pure-Go (`CGO_ENABLED=0`) tmux sidebar TUI that monitors AI coding agent
 
 ## Installation
 
-### Standalone binary + TPM plugin
+### Option 1: Standalone binary (no TPM needed)
+
+Install the binary from [GitHub Releases](https://github.com/danhper/tmux-agents/releases) or with Go:
 
 ```bash
-just install # installs tmux-agents into $GOBIN / $GOPATH/bin
-# or build locally for TPM:
-just build
+go install github.com/danhper/tmux-agents/cmd/tmux-agents@latest
+# or from a local checkout:
+just install
 ```
 
-In `~/.tmux.conf` (TPM):
+Then add a single line to `~/.tmux.conf` (after any `@sidebar_*` option overrides):
 
 ```tmux
-set -g @plugin 'danhper/tmux-agents'
+run-shell 'tmux-agents init'
 ```
 
-Or load directly without TPM:
+`tmux-agents init` sets `@agent_sidebar_bin` to the running binary and loads the embedded tmux configuration. Run `tmux-agents init --print` to inspect the bundled config and customizable `@sidebar_*` options.
+
+### Option 2: TPM (lightweight `plugin` branch)
+
+In `~/.tmux.conf`:
+
+```tmux
+set -g @plugin 'danhper/tmux-agents#plugin'
+```
+
+The orphan `plugin` branch contains only `tmux-agents.tmux` (no Go source tree). On load, it uses an existing `tmux-agents` binary on `$PATH` or automatically downloads and SHA-256 verifies the matching GitHub Release binary into `~/.tmux/plugins/tmux-agents/bin/tmux-agents`, then runs `tmux-agents init`. You can optionally pin a release tag with `set -g @tmux_agents_version 'v0.1.0'`.
+
+If you rely on the TPM-downloaded binary without adding it to `$PATH`, pass `--binary` when configuring agent hooks:
+
+```bash
+~/.tmux/plugins/tmux-agents/bin/tmux-agents setup claude --install --binary ~/.tmux/plugins/tmux-agents/bin/tmux-agents
+```
+
+### Option 3: Local checkout
+
+```bash
+just build
+```
 
 ```tmux
 run-shell '/path/to/tmux-agents/tmux-agents.tmux'

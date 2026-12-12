@@ -37,6 +37,11 @@ func TestCLIVersionSetupAndSetStatus(t *testing.T) {
 		t.Fatal("expected non-empty version")
 	}
 
+	initConf := run("init", "--print")
+	if !strings.Contains(initConf, "@sidebar_width") || !strings.Contains(initConf, "@agent_sidebar_bin") {
+		t.Fatalf("unexpected init --print output: %q", initConf)
+	}
+
 	manifestOut := run("setup")
 	var manifest map[string]any
 	if err := json.Unmarshal([]byte(manifestOut), &manifest); err != nil {
