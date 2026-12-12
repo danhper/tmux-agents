@@ -724,3 +724,101 @@ func TestUpdateBannerRendersWhenNewerVersionAvailable(t *testing.T) {
 		t.Fatalf("expected version in narrow footer, got %q", narrowFooter)
 	}
 }
+
+func TestAgentHarnessMetaLabel(t *testing.T) {
+	m := makeTestModel(32, 16, nil)
+
+	agents := []state.AgentType{
+		state.AgentClaude,
+		state.AgentCodex,
+		state.AgentOpenCode,
+		state.AgentCursor,
+		state.AgentAgy,
+	}
+
+	for _, ag := range agents {
+		lines := m.renderPaneRow(PaneItem{
+			PaneID:       "%1",
+			SessionTitle: "Session title",
+			Branch:       "main",
+			State: state.PaneState{
+				Agent:  ag,
+				Status: state.StatusRunning,
+				Prompt: "Working on task",
+			},
+		}, 32, true)
+		if len(lines) < 3 {
+			t.Fatalf("%s: expected >= 3 lines, got %d", ag, len(lines))
+		}
+		line2Plain := ansi.Strip(lines[1])
+		if !strings.HasPrefix(line2Plain, "    main") || !strings.HasSuffix(line2Plain, " "+ag.Label()) {
+			t.Fatalf("%s: expected right-aligned harness label on Line 2, got %q", ag, line2Plain)
+		}
+		if displayWidth(line2Plain) != 32 {
+			t.Fatalf("%s: expected exact width 32, got %d (%q)", ag, displayWidth(line2Plain), line2Plain)
+		}
+		// Muted gray (TextInactive = 244) and continuous selection background.
+		if !strings.Contains(lines[1], "38;5;244") {
+			t.Fatalf("%s: expected muted TextInactive color (244) in Line 2, got %q", ag, lines[1])
+		}
+		if strings.Contains(strings.TrimSuffix(lines[1], "\x1b[m"), "\x1b[m ") {
+			t.Fatalf("%s: found unstyled space cutout in selected Line 2: %q", ag, lines[1])
+		}
+	}
+
+	// Ports + harness combine cleanly on Line 2 and degrade gracefully on narrow widths.
+	withPorts := m.renderPaneRow(PaneItem{
+		PaneID:       "%2",
+		SessionTitle: "Web app",
+		Branch:       "main",
+		Ports:        []int{3000, 5173},
+		State:        state.PaneState{Agent: state.AgentClaude, Status: state.StatusRunning},
+	}, 32, false)
+	if got := ansi.Strip(withPorts[1]); got != "    main    :3000, 5173 · claude" {
+		t.Fatalf("unexpected Line 2 with ports + harness: %q", got)
+	}
+	narrowPorts := m.renderPaneRow(PaneItem{
+		PaneID:       "%2",
+		SessionTitle: "Web app",
+		Branch:       "feat/long-branch",
+		Ports:        []int{3000, 5173},
+		State:        state.PaneState{Agent: state.AgentOpenCode, Status: state.StatusRunning},
+	}, 22, false)
+	if got := ansi.Strip(narrowPorts[1]); displayWidth(got) != 22 || !strings.HasSuffix(got, "opencode") {
+		t.Fatalf("expected narrow Line 2 width 22 ending with opencode, got %q (width=%d)", got, displayWidth(got))
+	}
+
+	// Without branch or ports, titled session still shows right-aligned harness on Line 2.
+	noBranch := m.renderPaneRow(PaneItem{
+		PaneID:       "%3",
+		SessionTitle: "Non-git session",
+		State:        state.PaneState{Agent: state.AgentCursor, Status: state.StatusIdle},
+	}, 32, false)
+	if len(noBranch) != 3 {
+		t.Fatalf("expected 3 lines for non-git titled idle session, got %d", len(noBranch))
+	}
+	if got := ansi.Strip(noBranch[1]); !strings.HasSuffix(got, "cursor") || displayWidth(got) != 32 {
+		t.Fatalf("expected right-aligned cursor on Line 2, got %q (width=%d)", got, displayWidth(got))
+	}
+
+	// Untitled session already shows agent name on Line 1, so Line 2 omits duplicate harness label.
+	untitled := m.renderPaneRow(PaneItem{
+		PaneID: "%4",
+		Branch: "feat/cursor",
+		State:  state.PaneState{Agent: state.AgentAgy, Status: state.StatusIdle},
+	}, 32, false)
+	if got := ansi.Strip(untitled[1]); strings.Contains(got, "agy") {
+		t.Fatalf("expected no duplicate harness label on Line 2 for untitled session, got %q", got)
+	}
+
+	// Unknown agent does not add a harness label.
+	unknown := m.renderPaneRow(PaneItem{
+		PaneID:       "%5",
+		SessionTitle: "Unknown",
+		Branch:       "main",
+		State:        state.PaneState{Agent: state.AgentUnknown, Status: state.StatusIdle},
+	}, 32, false)
+	if got := ansi.Strip(unknown[1]); strings.TrimSpace(got) != "main" {
+		t.Fatalf("expected only branch for unknown agent, got %q", got)
+	}
+}

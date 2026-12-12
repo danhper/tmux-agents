@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -307,31 +308,21 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 		bodyW = 4
 	}
 
-	// Line 2: branch + listening ports (if any)
+	// Line 2: branch + right-aligned listening ports and/or discrete harness label
 	branchText := p.Branch
 	if branchText != "" && p.IsWorktree {
 		branchText = "+ " + branchText
 	}
 	portsText := formatPorts(p.Ports)
-	if branchText != "" || portsText != "" {
-		portsW := displayWidth(portsText)
-		availBranch := bodyW
-		if portsW > 0 {
-			availBranch = bodyW - portsW - 1
-		}
-		if availBranch < 0 {
-			availBranch = 0
-		}
-		bTrunc := truncateWidth(branchText, availBranch)
-		bGap := bodyW - displayWidth(bTrunc) - portsW
-		if bGap < 0 {
-			bGap = 0
-		}
-		branchLine := bg.Render(indent) +
-			bg.Foreground(m.Theme.Branch).Render(bTrunc) +
-			bg.Render(strings.Repeat(" ", bGap)) +
-			bg.Foreground(m.Theme.Port).Render(portsText)
-		lines = append(lines, branchLine)
+	agentText := ""
+	if p.State.Agent != state.AgentUnknown && p.SessionTitle != "" {
+		agentText = p.State.Agent.Label()
+	}
+	if branchText != "" || portsText != "" || agentText != "" {
+		lines = append(lines, renderMetaLine(
+			bg, indent, bodyW, branchText, portsText, agentText,
+			m.Theme.Branch, m.Theme.Port, m.Theme.TextInactive,
+		))
 	}
 
 	// Task progress line (auto-dismissed 3s after completion when idle)
@@ -416,6 +407,81 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 	}
 
 	return lines
+}
+
+// renderMetaLine renders Line 2 with the branch on the left and listening ports
+// and/or discrete harness label right-aligned on the right edge.
+func renderMetaLine(
+	bg lipgloss.Style,
+	indent string,
+	bodyW int,
+	branchText, portsText, agentText string,
+	branchCol, portCol, agentCol color.Color,
+) string {
+	minBranchSpace := 0
+	if branchText != "" {
+		minBranchSpace = min(displayWidth(branchText), 4) + 1
+	}
+	maxRight := max(bodyW-minBranchSpace, 0)
+
+	var rightStyled string
+	rightW := 0
+	switch {
+	case portsText != "" && agentText != "":
+		portsW := displayWidth(portsText)
+		agentW := displayWidth(agentText)
+		switch {
+		case portsW+3+agentW <= maxRight:
+			rightStyled = bg.Foreground(portCol).Render(portsText) + bg.Foreground(agentCol).Render(" · "+agentText)
+			rightW = portsW + 3 + agentW
+		case portsW+1+agentW <= maxRight:
+			rightStyled = bg.Foreground(portCol).Render(portsText) + bg.Render(" ") + bg.Foreground(agentCol).Render(agentText)
+			rightW = portsW + 1 + agentW
+		case agentW <= maxRight:
+			if availPorts := maxRight - agentW - 1; availPorts >= 3 {
+				pt := truncateWidth(portsText, availPorts)
+				rightStyled = bg.Foreground(portCol).Render(pt) + bg.Render(" ") + bg.Foreground(agentCol).Render(agentText)
+				rightW = displayWidth(pt) + 1 + agentW
+			} else {
+				rightStyled = bg.Foreground(agentCol).Render(agentText)
+				rightW = agentW
+			}
+		case maxRight > 0:
+			at := truncateWidth(agentText, maxRight)
+			rightStyled = bg.Foreground(agentCol).Render(at)
+			rightW = displayWidth(at)
+		}
+	case portsText != "":
+		pt := truncateWidth(portsText, bodyW)
+		rightStyled = bg.Foreground(portCol).Render(pt)
+		rightW = displayWidth(pt)
+	case agentText != "":
+		limit := bodyW
+		if branchText != "" && maxRight > 0 {
+			limit = maxRight
+		}
+		at := truncateWidth(agentText, limit)
+		rightStyled = bg.Foreground(agentCol).Render(at)
+		rightW = displayWidth(at)
+	}
+
+	availBranch := bodyW
+	if rightW > 0 {
+		availBranch = max(bodyW-rightW-1, 0)
+	}
+	bTrunc := truncateWidth(branchText, availBranch)
+	bGap := max(bodyW-displayWidth(bTrunc)-rightW, 0)
+
+	var b strings.Builder
+	b.WriteString(bg.Render(indent))
+	if bTrunc != "" {
+		b.WriteString(bg.Foreground(branchCol).Render(bTrunc))
+	}
+	if bGap > 0 {
+		b.WriteString(bg.Render(strings.Repeat(" ", bGap)))
+	}
+	b.WriteString(rightStyled)
+	return b.String()
 }
 
 func padRowLine(bg lipgloss.Style, indent, styledContent string, totalWidth int) string {
