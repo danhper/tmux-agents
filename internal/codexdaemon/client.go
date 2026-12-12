@@ -25,6 +25,25 @@ type Thread struct {
 	WaitReason string
 }
 
+// RateLimitWindow holds one rolling quota window from Codex's `account/rateLimits/read`.
+type RateLimitWindow struct {
+	WindowDurationMins int     `json:"windowDurationMins"`
+	UsedPercent        float64 `json:"usedPercent"`
+	ResetsAt           int64   `json:"resetsAt"`
+}
+
+// RateLimits holds primary/secondary quota windows returned by Codex app-server.
+type RateLimits struct {
+	Primary   *RateLimitWindow `json:"primary"`
+	Secondary *RateLimitWindow `json:"secondary"`
+}
+
+// AccountInfo holds basic identity metadata returned by Codex `account/read`.
+type AccountInfo struct {
+	Email    string
+	PlanType string
+}
+
 // Client talks read-only JSON-RPC over a Unix-domain WebSocket to Codex's local daemon.
 type Client struct {
 	conn   *websocket.Conn
@@ -178,6 +197,71 @@ func (c *Client) Snapshot(ctx context.Context) (map[string]Thread, error) {
 		cursor = *page.NextCursor
 	}
 	return threads, nil
+}
+
+// ReadRateLimits queries Codex's read-only `account/rateLimits/read` JSON-RPC endpoint.
+func (c *Client) ReadRateLimits(ctx context.Context) (*RateLimits, error) {
+	raw, err := c.request(ctx, "account/rateLimits/read", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	return ParseRateLimitsResult(raw)
+}
+
+// ParseRateLimitsResult parses the `result` object from `account/rateLimits/read`.
+func ParseRateLimitsResult(raw json.RawMessage) (*RateLimits, error) {
+	var resp struct {
+		RateLimits *RateLimits      `json:"rateLimits"`
+		Primary    *RateLimitWindow `json:"primary"`
+		Secondary  *RateLimitWindow `json:"secondary"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	if resp.RateLimits != nil {
+		return resp.RateLimits, nil
+	}
+	if resp.Primary != nil || resp.Secondary != nil {
+		return &RateLimits{Primary: resp.Primary, Secondary: resp.Secondary}, nil
+	}
+	return nil, errors.New("codex rateLimits missing in response")
+}
+
+// ReadAccount queries Codex's read-only `account/read` JSON-RPC endpoint.
+func (c *Client) ReadAccount(ctx context.Context) (*AccountInfo, error) {
+	raw, err := c.request(ctx, "account/read", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	return ParseAccountResult(raw)
+}
+
+// ParseAccountResult parses the `result` object from `account/read`.
+func ParseAccountResult(raw json.RawMessage) (*AccountInfo, error) {
+	var resp struct {
+		Account *struct {
+			Email    string `json:"email"`
+			PlanType string `json:"planType"`
+		} `json:"account"`
+		Email    string `json:"email"`
+		PlanType string `json:"planType"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	info := &AccountInfo{
+		Email:    resp.Email,
+		PlanType: resp.PlanType,
+	}
+	if resp.Account != nil {
+		if resp.Account.Email != "" {
+			info.Email = resp.Account.Email
+		}
+		if resp.Account.PlanType != "" {
+			info.PlanType = resp.Account.PlanType
+		}
+	}
+	return info, nil
 }
 
 type wireThread struct {

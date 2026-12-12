@@ -11,7 +11,7 @@ tmux-agents
     feat/cursor                 
     ▷ All tests pass.           
                                 
-╭ Activity │ Git ──────────────╮
+╭ Activity │ Git │ Usage ──────╮
 │22:15 Bash rm -rf /t… [rm,git]│
 │22:15 Read model.go           │
 │                              │

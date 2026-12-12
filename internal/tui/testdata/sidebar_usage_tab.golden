@@ -1,0 +1,24 @@
+ ≡1  ●0  ◎0  ◐0  ○1  ✕0         
+                             — ▾
+tmux-agents                     
+┃ ○ claude                      
+    main                        
+    Waiting for prompt…         
+                                
+                                
+                                
+╭ Activity │ Git │ Usage ──────╮
+│claude · work (Max)           │
+│ 5h ████░░░░░░  42% 2h15m     │
+│ 7d ███░░░░░░░  26% 4d12h     │
+│                              │
+│claude · personal (Pro)       │
+│ 5h █████████░  91% 1h5m      │
+│                              │
+│agy                           │
+│ Gem 5h █░░░░░░░░░   6% 5m    │
+│ 3P 5h  ░░░░░░░░░░   0%       │
+│                              │
+│                              │
+│                              │
+╰──────────────────────────────╯

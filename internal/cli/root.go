@@ -2,12 +2,14 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
@@ -21,6 +23,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/tmux"
 	"github.com/danhper/tmux-agents/internal/tui"
 	"github.com/danhper/tmux-agents/internal/update"
+	"github.com/danhper/tmux-agents/internal/usage"
 )
 
 // Version is set via -ldflags "-X github.com/danhper/tmux-agents/internal/cli.Version=..."
@@ -85,6 +88,7 @@ func NewRootCmd(streams IO) *cobra.Command {
 		newAutoCloseCmd(),
 		newSetStatusCmd(streams),
 		newJumpCmd(streams),
+		newUsageCmd(streams),
 	)
 	return root
 }
@@ -382,6 +386,149 @@ func newJumpCmd(streams IO) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func newUsageCmd(streams IO) *cobra.Command {
+	var jsonOut bool
+	var refresh bool
+	var listOnly bool
+	var accountsFlag string
+	var configFlag string
+
+	cmd := &cobra.Command{
+		Use:   "usage",
+		Short: "Inspect configured plan usage accounts and current quota consumption",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			var tmuxOpts map[string]string
+			if strings.TrimSpace(streams.Getenv("TMUX")) != "" {
+				tmuxOpts = tmux.NewClient().GlobalOptions(ctx)
+			}
+			var extraClaude, extraCodex []string
+			if store, err := state.Open(state.DefaultDir(streams.Getenv)); err == nil {
+				if all, err := store.ReadAllPanes(); err == nil {
+					for _, ps := range all {
+						if ps.ClaudeConfigDir != "" {
+							extraClaude = append(extraClaude, ps.ClaudeConfigDir)
+						}
+						if ps.CodexHome != "" {
+							extraCodex = append(extraCodex, ps.CodexHome)
+						}
+					}
+				}
+			}
+
+			cfg := usage.LoadConfig(usage.LoadOptions{
+				Getenv:          streams.Getenv,
+				TmuxOptions:     tmuxOpts,
+				ConfigPath:      configFlag,
+				AccountsSpec:    accountsFlag,
+				ExtraClaudeDirs: extraClaude,
+				ExtraCodexDirs:  extraCodex,
+			})
+
+			if listOnly {
+				if jsonOut {
+					enc := json.NewEncoder(streams.Out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(cfg.Accounts)
+				}
+				if len(cfg.Accounts) == 0 {
+					fmt.Fprintln(streams.Out, "No usage accounts discovered or configured.")
+					return nil
+				}
+				for _, a := range cfg.Accounts {
+					src := a.ConfigDir
+					if src == "" {
+						src = a.AuthFile
+					}
+					if src == "" {
+						src = a.StateDB
+					}
+					if src != "" {
+						fmt.Fprintf(streams.Out, "%-20s (%s)\n", a.EffectiveID(), src)
+					} else {
+						fmt.Fprintln(streams.Out, a.EffectiveID())
+					}
+				}
+				return nil
+			}
+
+			poller := usage.NewPoller(cfg.RefreshInterval, ResolvedVersion())
+			poller.Getenv = streams.Getenv
+			snap := poller.Fetch(ctx, cfg.Accounts, refresh)
+
+			if jsonOut {
+				enc := json.NewEncoder(streams.Out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(snap)
+			}
+			if len(snap.Accounts) == 0 {
+				fmt.Fprintln(streams.Out, "No usage accounts discovered or configured.")
+				return nil
+			}
+			now := time.Now()
+			for i, acc := range snap.Accounts {
+				if i > 0 {
+					fmt.Fprintln(streams.Out)
+				}
+				hdr := acc.Harness.Label()
+				if acc.Label != "" && acc.Label != "default" {
+					hdr += " · " + acc.Label
+				}
+				if acc.Email != "" {
+					hdr += " <" + acc.Email + ">"
+				}
+				if acc.Plan != "" {
+					hdr += " (" + acc.Plan + ")"
+				}
+				if acc.Stale {
+					hdr += " [cached]"
+				}
+				fmt.Fprintln(streams.Out, hdr)
+				if len(acc.Windows) == 0 {
+					msg := acc.Error
+					if msg == "" {
+						msg = "no quota data"
+					}
+					fmt.Fprintf(streams.Out, "  %s\n", msg)
+					continue
+				}
+				for _, w := range acc.Windows {
+					resetStr := ""
+					if w.ResetsAt != nil {
+						d := w.ResetsAt.Sub(now).Round(time.Minute)
+						if d <= 0 {
+							resetStr = " (resets now)"
+						} else {
+							resetStr = fmt.Sprintf(" (resets in %s)", d)
+						}
+					}
+					if w.Detail == "unlimited" {
+						fmt.Fprintf(streams.Out, "  %-10s unlimited%s\n", w.Name, resetStr)
+					} else if w.Detail != "" {
+						fmt.Fprintf(streams.Out, "  %-10s %5.1f%% (%s)%s\n", w.Name, w.UsedPercent, w.Detail, resetStr)
+					} else {
+						fmt.Fprintf(streams.Out, "  %-10s %5.1f%%%s\n", w.Name, w.UsedPercent, resetStr)
+					}
+				}
+				if acc.Extra != "" {
+					fmt.Fprintf(streams.Out, "  %s\n", acc.Extra)
+				}
+				if acc.Stale && acc.Error != "" {
+					fmt.Fprintf(streams.Out, "  cached: %s\n", acc.Error)
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output usage snapshot as JSON")
+	cmd.Flags().BoolVar(&refresh, "refresh", false, "Bypass local disk cache and fetch fresh usage")
+	cmd.Flags().BoolVar(&listOnly, "list", false, "List resolved accounts without querying remote endpoints")
+	cmd.Flags().StringVar(&accountsFlag, "accounts", "", "Comma-separated harness/account filter override (same syntax as @sidebar_usage_accounts)")
+	cmd.Flags().StringVar(&configFlag, "config", "", "Path to usage.toml config file")
+	return cmd
 }
 
 // Keep context import used cleanly for future subcommands.

@@ -161,6 +161,7 @@ type PaneState struct {
 	Cwd                   string                  `json:"cwd,omitempty"`
 	WorkspacePaths        []string                `json:"workspace_paths,omitempty"`
 	ClaudeConfigDir       string                  `json:"claude_config_dir,omitempty"`
+	CodexHome             string                  `json:"codex_home,omitempty"`
 	BgCmd                 string                  `json:"bg_cmd,omitempty"`
 	PermissionMode        PermissionMode          `json:"permission_mode,omitempty"`
 	Prompt                string                  `json:"prompt,omitempty"`

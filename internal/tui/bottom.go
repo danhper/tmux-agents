@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"strings"
 	"time"
 
@@ -10,14 +11,52 @@ import (
 
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/state"
+	"github.com/danhper/tmux-agents/internal/usage"
 )
 
+type bottomTabHit struct {
+	tab    BottomTab
+	xStart int
+	xEnd   int
+}
+
 type bottomTabHits struct {
-	y        int
-	actStart int
-	actEnd   int
-	gitStart int
-	gitEnd   int
+	y          int
+	tabs       []bottomTabHit
+	actStart   int
+	actEnd     int
+	gitStart   int
+	gitEnd     int
+	usageStart int
+	usageEnd   int
+}
+
+func (h bottomTabHits) tabAt(x int) (BottomTab, bool) {
+	for _, t := range h.tabs {
+		if x >= t.xStart && x < t.xEnd {
+			return t.tab, true
+		}
+	}
+	return TabActivity, false
+}
+
+func bottomTabLabel(tab BottomTab, compact bool) string {
+	switch tab {
+	case TabActivity:
+		if compact {
+			return "Act"
+		}
+		return "Activity"
+	case TabGit:
+		return "Git"
+	case TabUsage:
+		if compact {
+			return "Use"
+		}
+		return "Usage"
+	default:
+		return ""
+	}
 }
 
 func (m *Model) renderBottomPanel(width, height int, topOffset int) ([]string, bottomTabHits) {
@@ -30,47 +69,101 @@ func (m *Model) renderBottomPanel(width, height int, topOffset int) ([]string, b
 	}
 	borderStyle := lipgloss.NewStyle().Foreground(borderColor)
 
-	actStyle := lipgloss.NewStyle().Foreground(m.Theme.TextInactive)
-	gitStyle := lipgloss.NewStyle().Foreground(m.Theme.TextInactive)
-	if m.ActiveTab() == TabActivity {
-		actStyle = lipgloss.NewStyle().Foreground(m.Theme.TextActive).Bold(true)
-	} else {
-		gitStyle = lipgloss.NewStyle().Foreground(m.Theme.TextActive).Bold(true)
-	}
+	tabs := m.visibleBottomTabs()
+	activeTab := m.ActiveTab()
 
-	// Top border: ╭ Activity │ Git ──────╮
+	// Choose separator & label density that fits within width.
 	titlePrefix := "╭ "
-	actLabel := "Activity"
 	sepLabel := " │ "
-	gitLabel := "Git"
 	titleSuffix := " "
+	compactLabels := false
 
-	hits := bottomTabHits{
-		y:        topOffset,
-		actStart: displayWidth(titlePrefix),
-		actEnd:   displayWidth(titlePrefix) + displayWidth(actLabel),
-		gitStart: displayWidth(titlePrefix) + displayWidth(actLabel) + displayWidth(sepLabel),
-		gitEnd:   displayWidth(titlePrefix) + displayWidth(actLabel) + displayWidth(sepLabel) + displayWidth(gitLabel),
+	measureHeader := func(sep string, compact bool) int {
+		used := displayWidth(titlePrefix) + displayWidth(titleSuffix) + 1 // +1 for "╮"
+		for i, t := range tabs {
+			if i > 0 {
+				used += displayWidth(sep)
+			}
+			used += displayWidth(bottomTabLabel(t, compact))
+		}
+		return used
 	}
 
-	headerUsed := displayWidth(titlePrefix) + displayWidth(actLabel) + displayWidth(sepLabel) + displayWidth(gitLabel) + displayWidth(titleSuffix) + 1
-	dashes := width - headerUsed
+	headerUsed := measureHeader(sepLabel, false)
+	if headerUsed > width {
+		sepLabel = "│"
+		headerUsed = measureHeader(sepLabel, false)
+	}
+	if headerUsed > width {
+		compactLabels = true
+		headerUsed = measureHeader(sepLabel, true)
+	}
+
+	hits := bottomTabHits{y: topOffset}
+	var topBuilder strings.Builder
+	topBuilder.WriteString(borderStyle.Render(titlePrefix))
+	cursorX := displayWidth(titlePrefix)
+	maxContentX := width - displayWidth(titleSuffix) - 1 // leave room for suffix + "╮"
+
+	for i, tab := range tabs {
+		sepW := 0
+		if i > 0 {
+			sepW = displayWidth(sepLabel)
+		}
+		lbl := bottomTabLabel(tab, compactLabels)
+		lblW := displayWidth(lbl)
+		if cursorX+sepW+lblW > maxContentX {
+			avail := maxContentX - cursorX - sepW
+			if avail < 1 {
+				break
+			}
+			lbl = truncateWidth(lbl, avail)
+			lblW = displayWidth(lbl)
+		}
+		if i > 0 {
+			topBuilder.WriteString(borderStyle.Render(sepLabel))
+			cursorX += sepW
+		}
+		hit := bottomTabHit{
+			tab:    tab,
+			xStart: cursorX,
+			xEnd:   cursorX + lblW,
+		}
+		hits.tabs = append(hits.tabs, hit)
+		switch tab {
+		case TabActivity:
+			hits.actStart, hits.actEnd = hit.xStart, hit.xEnd
+		case TabGit:
+			hits.gitStart, hits.gitEnd = hit.xStart, hit.xEnd
+		case TabUsage:
+			hits.usageStart, hits.usageEnd = hit.xStart, hit.xEnd
+		}
+
+		style := lipgloss.NewStyle().Foreground(m.Theme.TextInactive)
+		if tab == activeTab {
+			style = lipgloss.NewStyle().Foreground(m.Theme.TextActive).Bold(true)
+		}
+		topBuilder.WriteString(style.Render(lbl))
+		cursorX += lblW
+	}
+
+	dashes := maxContentX - cursorX
 	if dashes < 0 {
 		dashes = 0
 	}
-	topLine := borderStyle.Render(titlePrefix) +
-		actStyle.Render(actLabel) +
-		borderStyle.Render(sepLabel) +
-		gitStyle.Render(gitLabel) +
-		borderStyle.Render(titleSuffix+strings.Repeat("─", dashes)+"╮")
+	topBuilder.WriteString(borderStyle.Render(titleSuffix + strings.Repeat("─", dashes) + "╮"))
+	topLine := topBuilder.String()
 
 	innerW := width - 2
 	innerH := height - 2
 	var body []string
-	if m.ActiveTab() == TabActivity {
+	switch activeTab {
+	case TabActivity:
 		body = m.renderActivityBody(innerW)
-	} else {
+	case TabGit:
 		body = m.renderGitBody(innerW)
+	case TabUsage:
+		body = m.renderUsageBody(innerW)
 	}
 
 	maxScroll := len(body) - innerH
@@ -254,6 +347,211 @@ func (m *Model) renderGitBody(width int) []string {
 	appendSection("Unstaged", st.Unstaged)
 	appendSection("Untracked", st.Untracked)
 	return lines
+}
+
+func (m *Model) renderUsageBody(width int) []string {
+	accounts := m.UsageSnapshot.Accounts
+	if len(accounts) == 0 {
+		if m.Usage != nil && !m.usageLoaded {
+			return []string{centerMuted("Loading plan usage…", width, m.Theme.TextInactive)}
+		}
+		return []string{centerMuted("No usage accounts", width, m.Theme.TextInactive)}
+	}
+
+	now := time.Now()
+	if m.Now != nil {
+		now = m.Now()
+	}
+
+	harnessCounts := map[state.AgentType]int{}
+	for _, a := range accounts {
+		harnessCounts[a.Harness]++
+	}
+
+	var lines []string
+	for idx, acc := range accounts {
+		if idx > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, m.renderUsageAccountHeader(acc, harnessCounts[acc.Harness] > 1, width))
+
+		if len(acc.Windows) == 0 {
+			msg := acc.Error
+			if msg == "" {
+				msg = "No quota data"
+			}
+			lines = append(lines, " "+lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(truncateWidth(msg, max(1, width-1))))
+			continue
+		}
+
+		labelW := 0
+		for _, w := range acc.Windows {
+			if dw := displayWidth(w.Name); dw > labelW {
+				labelW = dw
+			}
+		}
+		maxLabelW := max(2, min(9, width/3))
+		if labelW > maxLabelW {
+			labelW = maxLabelW
+		}
+
+		for _, w := range acc.Windows {
+			lines = append(lines, m.renderUsageWindowRow(w, labelW, width, now))
+		}
+		if acc.Extra != "" {
+			lines = append(lines, " "+lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(truncateWidth(acc.Extra, max(1, width-1))))
+		}
+		if acc.Stale && acc.Error != "" {
+			lines = append(lines, " "+lipgloss.NewStyle().Foreground(m.Theme.StatusWaiting).Render(truncateWidth("cached · "+acc.Error, max(1, width-1))))
+		}
+	}
+	return lines
+}
+
+func (m *Model) renderUsageAccountHeader(acc usage.AccountUsage, multiForHarness bool, width int) string {
+	agentName := acc.Harness.Label()
+	agentStyle := lipgloss.NewStyle().Foreground(m.Theme.AgentColor(acc.Harness)).Bold(true)
+	out := agentStyle.Render(agentName)
+	usedW := displayWidth(agentName)
+
+	label := acc.Label
+	if label == "default" || label == "" {
+		if multiForHarness && acc.Email != "" {
+			label = shortAccountEmail(acc.Email)
+		} else if !multiForHarness {
+			label = ""
+		}
+	}
+	if label != "" && usedW+3 < width {
+		sep := " · "
+		avail := width - usedW - displayWidth(sep)
+		if acc.Plan != "" && avail > 8 {
+			// Reserve room for plan tag when reasonably wide.
+			planReserve := displayWidth(acc.Plan) + 3
+			if avail-planReserve >= 4 {
+				avail -= planReserve
+			}
+		}
+		lbl := truncateWidth(label, avail)
+		out += lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(sep) +
+			lipgloss.NewStyle().Foreground(m.Theme.TextActive).Render(lbl)
+		usedW += displayWidth(sep) + displayWidth(lbl)
+	}
+
+	if acc.Plan != "" {
+		planTag := " (" + acc.Plan + ")"
+		if usedW+displayWidth(planTag) <= width {
+			out += lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(planTag)
+			usedW += displayWidth(planTag)
+		}
+	}
+
+	if acc.Stale && usedW+2 <= width {
+		out += lipgloss.NewStyle().Foreground(m.Theme.StatusWaiting).Render(" ~")
+	}
+
+	return out
+}
+
+func (m *Model) renderUsageWindowRow(w usage.QuotaWindow, labelW, width int, now time.Time) string {
+	lbl := truncateWidth(w.Name, labelW)
+	lblPad := lbl + strings.Repeat(" ", max(0, labelW-displayWidth(lbl)))
+	lblStyled := lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(lblPad)
+
+	col := m.usageColor(w.UsedPercent)
+	var pctPlain string
+	if w.Detail == "unlimited" {
+		pctPlain = "unlim"
+		col = m.Theme.StatusRunning
+	} else {
+		pctPlain = fmt.Sprintf("%3.0f%%", w.UsedPercent)
+	}
+	pctStyled := lipgloss.NewStyle().Foreground(col).Bold(w.UsedPercent >= 85).Render(pctPlain)
+
+	resetPlain := ""
+	if w.ResetsAt != nil {
+		resetPlain = formatResetCountdown(*w.ResetsAt, now)
+	}
+
+	// Layout: " " + label + " " + [bar + " "] + pct + [" " + reset]
+	baseW := 1 + labelW + 1 + displayWidth(pctPlain)
+	resetW := 0
+	if resetPlain != "" && baseW+1+displayWidth(resetPlain) <= width {
+		resetW = 1 + displayWidth(resetPlain)
+	} else {
+		resetPlain = ""
+	}
+
+	barSpace := width - baseW - resetW - 1 // -1 for space after bar
+	barStyled := ""
+	if barSpace >= 4 {
+		barW := min(barSpace, 10)
+		filled := int(math.Round(w.UsedPercent / 100.0 * float64(barW)))
+		if filled < 0 {
+			filled = 0
+		}
+		if filled > barW {
+			filled = barW
+		}
+		if w.UsedPercent > 0 && filled == 0 {
+			filled = 1
+		}
+		barStyled = lipgloss.NewStyle().Foreground(col).Render(strings.Repeat("█", filled)) +
+			lipgloss.NewStyle().Foreground(m.Theme.BorderInactive).Render(strings.Repeat("░", barW-filled)) + " "
+	}
+
+	row := " " + lblStyled + " " + barStyled + pctStyled
+	if resetPlain != "" {
+		row += " " + lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(resetPlain)
+	}
+	return row
+}
+
+func (m *Model) usageColor(usedPct float64) color.Color {
+	switch {
+	case usedPct >= 85:
+		return m.Theme.StatusError
+	case usedPct >= 60:
+		return m.Theme.StatusWaiting
+	default:
+		return m.Theme.StatusRunning
+	}
+}
+
+func shortAccountEmail(email string) string {
+	email = strings.TrimSpace(email)
+	if at := strings.IndexByte(email, '@'); at > 0 {
+		return email[:at]
+	}
+	return email
+}
+
+func formatResetCountdown(resetAt, now time.Time) string {
+	d := resetAt.Sub(now)
+	if d <= 0 {
+		return "now"
+	}
+	mins := int(d.Round(time.Minute) / time.Minute)
+	if mins < 1 {
+		return "<1m"
+	}
+	if mins < 60 {
+		return fmt.Sprintf("%dm", mins)
+	}
+	hours := mins / 60
+	remMins := mins % 60
+	if hours < 24 {
+		if remMins == 0 {
+			return fmt.Sprintf("%dh", hours)
+		}
+		return fmt.Sprintf("%dh%dm", hours, remMins)
+	}
+	days := hours / 24
+	remHours := hours % 24
+	if remHours == 0 {
+		return fmt.Sprintf("%dd", days)
+	}
+	return fmt.Sprintf("%dd%dh", days, remHours)
 }
 
 func centerMuted(msg string, width int, col color.Color) string {

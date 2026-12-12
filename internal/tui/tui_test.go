@@ -14,6 +14,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/theme"
 	"github.com/danhper/tmux-agents/internal/tmux"
+	"github.com/danhper/tmux-agents/internal/usage"
 )
 
 func fixedNow() time.Time {
@@ -398,20 +399,29 @@ func TestWindowWithoutAgentDefaultsToGitAndShowsNoActivity(t *testing.T) {
 		t.Fatalf("leaked window 1 data in window 2:\n%s", beforeGit)
 	}
 
-	// Once git fetch completes for /work/repo-b, Git tab shows window 2's branch.
+	// Once git fetch completes for /work/repo-b with dirty changes, Git tab shows window 2's branch.
 	m.Update(gitResultMsg{
-		dir:    "/work/repo-b",
-		status: gitinfo.Status{IsRepo: true, Branch: "branch-window-2"},
+		dir: "/work/repo-b",
+		status: gitinfo.Status{
+			IsRepo:     true,
+			Branch:     "branch-window-2",
+			FilesCount: 1,
+			Unstaged:   []gitinfo.FileEntry{{Status: "M", Path: "main.go"}},
+		},
 	})
 	withGit := ansi.Strip(m.RenderString())
 	if !strings.Contains(withGit, "branch-window-2") {
 		t.Fatalf("expected window 2 branch in Git tab, got:\n%s", withGit)
 	}
 
-	// Switching to Activity tab (shift+tab) must show "No activity" and NOT window 1's activity.
+	// Cycling bottom tabs via shift+tab moves Git -> Usage -> Activity, and Activity must show "No activity" without leaking window 1.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	if m.ActiveTab() != TabUsage {
+		t.Fatalf("expected Usage tab after first shift+tab from Git, got %v", m.ActiveTab())
+	}
 	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
 	if m.ActiveTab() != TabActivity {
-		t.Fatalf("expected Activity tab after shift+tab, got %v", m.ActiveTab())
+		t.Fatalf("expected Activity tab after second shift+tab, got %v", m.ActiveTab())
 	}
 	if m.SelectedIdx != -1 {
 		t.Fatalf("expected SelectedIdx to stay -1 on shift+tab, got %d", m.SelectedIdx)
@@ -479,7 +489,12 @@ func TestWindowWithoutAgentClickActivityAndManualBrowse(t *testing.T) {
 	m.SelectedIdx = -1
 	m.Git = gitinfo.NewPoller()
 	m.gitByDir = map[string]gitinfo.Status{
-		"/work/repo-b": {IsRepo: true, Branch: "win2-branch"},
+		"/work/repo-b": {
+			IsRepo:     true,
+			Branch:     "win2-branch",
+			FilesCount: 1,
+			Unstaged:   []gitinfo.FileEntry{{Status: "M", Path: "app.go"}},
+		},
 	}
 
 	m.Update(refreshResultMsg{
@@ -577,7 +592,7 @@ func TestAgentStartsAndExitsInPaneTransitionsDefaultTab(t *testing.T) {
 	m := makeTestModel(32, 16, nil)
 	m.SelectedIdx = -1
 
-	// Initially window @2 pane %5 has no agent -> Git tab by default.
+	// Initially window @2 pane %5 has no agent and clean/non-repo status -> Usage tab by default.
 	m.Update(refreshResultMsg{
 		groups:         nil,
 		activePaneID:   "%5",
@@ -585,8 +600,8 @@ func TestAgentStartsAndExitsInPaneTransitionsDefaultTab(t *testing.T) {
 		activePaneCwd:  "/work/repo",
 		sidebarFocused: false,
 	})
-	if m.ActiveTab() != TabGit || m.SelectedIdx != -1 {
-		t.Fatalf("expected TabGit with no agent, got tab=%v idx=%d", m.ActiveTab(), m.SelectedIdx)
+	if m.ActiveTab() != TabUsage || m.SelectedIdx != -1 {
+		t.Fatalf("expected TabUsage with no agent in clean worktree, got tab=%v idx=%d", m.ActiveTab(), m.SelectedIdx)
 	}
 
 	// Agent starts in %5 -> switches to TabActivity automatically.
@@ -614,7 +629,7 @@ func TestAgentStartsAndExitsInPaneTransitionsDefaultTab(t *testing.T) {
 	m.setActiveTab(TabGit)
 	m.setActiveTab(TabActivity)
 
-	// Agent exits in %5 -> transitions back to TabGit by default (not stuck on agent's TabActivity).
+	// Agent exits in %5 -> transitions back to TabUsage by default (not stuck on agent's TabActivity).
 	m.Update(refreshResultMsg{
 		groups:         nil,
 		activePaneID:   "%5",
@@ -622,8 +637,85 @@ func TestAgentStartsAndExitsInPaneTransitionsDefaultTab(t *testing.T) {
 		activePaneCwd:  "/work/repo",
 		sidebarFocused: false,
 	})
-	if m.ActiveTab() != TabGit || m.SelectedIdx != -1 {
-		t.Fatalf("expected TabGit after agent exits %%5, got tab=%v idx=%d", m.ActiveTab(), m.SelectedIdx)
+	if m.ActiveTab() != TabUsage || m.SelectedIdx != -1 {
+		t.Fatalf("expected TabUsage after agent exits %%5, got tab=%v idx=%d", m.ActiveTab(), m.SelectedIdx)
+	}
+}
+
+func TestNewWindowWithCleanWorktreeDefaultsToUsage(t *testing.T) {
+	// 1. Clean git worktree defaults to Usage once git status loads.
+	m := makeTestModel(32, 18, nil)
+	m.SelectedIdx = -1
+	m.Git = gitinfo.NewPoller()
+	m.gitByDir = map[string]gitinfo.Status{}
+
+	_, cmd := m.Update(refreshResultMsg{
+		activePaneID:   "%9",
+		activeWindowID: "@9",
+		activePaneCwd:  "/work/clean-repo",
+		sidebarFocused: false,
+	})
+	if cmd == nil {
+		t.Fatal("expected initial git poll cmd for new window")
+	}
+	m.Update(gitResultMsg{
+		dir:    "/work/clean-repo",
+		status: gitinfo.Status{IsRepo: true, Branch: "main"},
+	})
+	if m.ActiveTab() != TabUsage {
+		t.Fatalf("expected TabUsage for clean worktree in new window, got %v", m.ActiveTab())
+	}
+
+	// Explicit user switch to Git is preserved even on subsequent clean git updates.
+	m.setActiveTab(TabGit)
+	m.Update(gitResultMsg{
+		dir:    "/work/clean-repo",
+		status: gitinfo.Status{IsRepo: true, Branch: "main"},
+	})
+	if m.ActiveTab() != TabGit {
+		t.Fatalf("expected manual TabGit choice to be preserved, got %v", m.ActiveTab())
+	}
+
+	// 2. Dirty git worktree defaults to Git.
+	mDirty := makeTestModel(32, 18, nil)
+	mDirty.SelectedIdx = -1
+	mDirty.Git = gitinfo.NewPoller()
+	mDirty.gitByDir = map[string]gitinfo.Status{}
+	mDirty.Update(refreshResultMsg{
+		activePaneID:   "%10",
+		activeWindowID: "@10",
+		activePaneCwd:  "/work/dirty-repo",
+		sidebarFocused: false,
+	})
+	mDirty.Update(gitResultMsg{
+		dir: "/work/dirty-repo",
+		status: gitinfo.Status{
+			IsRepo:     true,
+			Branch:     "feat/x",
+			FilesCount: 1,
+			Untracked:  []gitinfo.FileEntry{{Status: "?", Path: "new.go"}},
+		},
+	})
+	if mDirty.ActiveTab() != TabGit {
+		t.Fatalf("expected TabGit for dirty worktree in new window, got %v", mDirty.ActiveTab())
+	}
+
+	// 3. Clean worktree falls back to Git when Usage tab is hidden via config.
+	mNoUsage := makeTestModel(32, 18, nil)
+	mNoUsage.SelectedIdx = -1
+	mNoUsage.BottomTabs = parseBottomTabs("activity,git")
+	mNoUsage.Git = gitinfo.NewPoller()
+	mNoUsage.gitByDir = map[string]gitinfo.Status{
+		"/work/clean-repo": {IsRepo: true, Branch: "main"},
+	}
+	mNoUsage.Update(refreshResultMsg{
+		activePaneID:   "%11",
+		activeWindowID: "@11",
+		activePaneCwd:  "/work/clean-repo",
+		sidebarFocused: false,
+	})
+	if mNoUsage.ActiveTab() != TabGit {
+		t.Fatalf("expected TabGit when Usage tab is hidden, got %v", mNoUsage.ActiveTab())
 	}
 }
 
@@ -722,5 +814,156 @@ func TestUpdateBannerRendersWhenNewerVersionAvailable(t *testing.T) {
 	narrowFooter := ansi.Strip(narrowLines[len(narrowLines)-1])
 	if !strings.Contains(narrowFooter, "v0.2.0") {
 		t.Fatalf("expected version in narrow footer, got %q", narrowFooter)
+	}
+}
+
+func TestGoldenUsageTabMultiAccount(t *testing.T) {
+	now := fixedNow()
+	reset2h := now.Add(2*time.Hour + 15*time.Minute)
+	reset4d := now.Add(4*24*time.Hour + 12*time.Hour)
+	reset1h := now.Add(65 * time.Minute)
+	reset5m := now.Add(5 * time.Minute)
+
+	m := makeTestModel(32, 24, []RepoGroup{
+		{
+			Key:  "/work/tmux-agents",
+			Name: "tmux-agents",
+			Panes: []PaneItem{
+				{
+					PaneID:   "%1",
+					Active:   true,
+					RepoName: "tmux-agents",
+					Branch:   "main",
+					State: state.PaneState{
+						PaneID: "%1",
+						Agent:  state.AgentClaude,
+						Status: state.StatusIdle,
+					},
+				},
+			},
+		},
+	})
+	m.BottomHeight = 15
+	m.setActiveTab(TabUsage)
+	m.usageLoaded = true
+	m.UsageSnapshot = usage.Snapshot{
+		FetchedAt: now,
+		Accounts: []usage.AccountUsage{
+			{
+				AccountID: "claude:work",
+				Harness:   state.AgentClaude,
+				Label:     "work",
+				Plan:      "Max",
+				Windows: []usage.QuotaWindow{
+					{Name: "5h", UsedPercent: 42, ResetsAt: &reset2h},
+					{Name: "7d", UsedPercent: 26, ResetsAt: &reset4d},
+				},
+			},
+			{
+				AccountID: "claude:personal",
+				Harness:   state.AgentClaude,
+				Label:     "personal",
+				Plan:      "Pro",
+				Windows: []usage.QuotaWindow{
+					{Name: "5h", UsedPercent: 91, ResetsAt: &reset1h},
+				},
+			},
+			{
+				AccountID: "agy:default",
+				Harness:   state.AgentAgy,
+				Label:     "default",
+				Windows: []usage.QuotaWindow{
+					{Name: "Gem 5h", UsedPercent: 6, ResetsAt: &reset5m},
+					{Name: "3P 5h", UsedPercent: 0},
+				},
+			},
+		},
+	}
+
+	plain := ansi.Strip(m.RenderString())
+	goldentest.AssertText(t, "sidebar_usage_tab", plain)
+}
+
+func TestConfigurableBottomTabsAndNavigation(t *testing.T) {
+	// Hide Usage tab via @sidebar_bottom_tabs = "activity,git".
+	tabs := parseBottomTabs("activity,git")
+	if len(tabs) != 2 || tabs[0] != TabActivity || tabs[1] != TabGit {
+		t.Fatalf("unexpected parsed tabs: %v", tabs)
+	}
+
+	m := makeTestModel(32, 18, []RepoGroup{
+		{
+			Key:  "/work/repo",
+			Name: "repo",
+			Panes: []PaneItem{
+				{PaneID: "%1", RepoName: "repo", State: state.PaneState{Agent: state.AgentClaude, Status: state.StatusIdle}},
+			},
+		},
+	})
+	m.BottomTabs = tabs
+
+	rendered := ansi.Strip(m.RenderString())
+	if strings.Contains(rendered, "Usage") {
+		t.Fatalf("expected Usage tab hidden when configured to activity,git:\n%s", rendered)
+	}
+	// Shift+Tab cycles Activity -> Git -> Activity (skipping Usage).
+	if m.ActiveTab() != TabActivity {
+		t.Fatalf("expected Activity default, got %v", m.ActiveTab())
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	if m.ActiveTab() != TabGit {
+		t.Fatalf("expected Git after shift+tab, got %v", m.ActiveTab())
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	if m.ActiveTab() != TabActivity {
+		t.Fatalf("expected wrap back to Activity, got %v", m.ActiveTab())
+	}
+
+	// Enable all three tabs and verify clicking Usage tab and h/l switching when FocusBottom.
+	m.BottomTabs = parseBottomTabs("activity,git,usage")
+	_ = m.RenderString()
+	m.Update(tea.MouseClickMsg(tea.Mouse{
+		Button: tea.MouseLeft,
+		X:      m.bottomHits.usageStart + 1,
+		Y:      m.bottomHits.y,
+	}))
+	if m.ActiveTab() != TabUsage || m.Focus != FocusBottom {
+		t.Fatalf("expected Usage tab focused after click, got tab=%v focus=%v", m.ActiveTab(), m.Focus)
+	}
+	m.Update(tea.KeyPressMsg{Code: 'h', Text: "h"})
+	if m.ActiveTab() != TabGit {
+		t.Fatalf("expected Git after h in FocusBottom, got %v", m.ActiveTab())
+	}
+	m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	if m.ActiveTab() != TabUsage {
+		t.Fatalf("expected Usage after l in FocusBottom, got %v", m.ActiveTab())
+	}
+}
+
+func TestUsageTabNarrowWidthClampsWithinBorder(t *testing.T) {
+	now := fixedNow()
+	reset := now.Add(3*time.Hour + 20*time.Minute)
+	m := makeTestModel(20, 16, nil)
+	m.setActiveTab(TabUsage)
+	m.usageLoaded = true
+	m.UsageSnapshot = usage.Snapshot{
+		Accounts: []usage.AccountUsage{
+			{
+				AccountID: "claude:very-long-account-name",
+				Harness:   state.AgentClaude,
+				Label:     "very-long-account-name",
+				Plan:      "Max 20x",
+				Stale:     true,
+				Error:     "rate limited",
+				Windows: []usage.QuotaWindow{
+					{Name: "Gem 5h", UsedPercent: 72, ResetsAt: &reset},
+				},
+			},
+		},
+	}
+	for i, line := range strings.Split(ansi.Strip(m.RenderString()), "\n") {
+		if w := displayWidth(line); w > 20 {
+			t.Fatalf("line %d overflowed width 20 (got %d): %q", i, w, line)
+		}
 	}
 }
