@@ -100,3 +100,7 @@ just check      # fmt-check, vet, test, build
 just test-race  # race detector tests
 just test-update # regenerate TUI golden snapshots
 ```
+
+## Credits
+
+This project was originally ported from [hiroppy/tmux-agent-sidebar](https://github.com/hiroppy/tmux-agent-sidebar) and has since been extensively modified and expanded.
