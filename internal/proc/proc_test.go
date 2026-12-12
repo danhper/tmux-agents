@@ -1,8 +1,14 @@
 package proc
 
 import (
+	"context"
+	"errors"
+	"io/fs"
+	"net"
+	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/danhper/tmux-agents/internal/state"
 )
@@ -84,5 +90,80 @@ func TestParseLsofPortsAndPanePorts(t *testing.T) {
 	want := []int{3000, 8000}
 	if !slices.Equal(got, want) {
 		t.Fatalf("PanePorts = %v, want %v", got, want)
+	}
+}
+
+type fakeFileInfo struct {
+	name string
+	mode fs.FileMode
+	dir  bool
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() fs.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return f.dir }
+func (f fakeFileInfo) Sys() any           { return nil }
+
+func TestResolveLsofBinary(t *testing.T) {
+	notFound := func(string) (string, error) { return "", errors.New("not found") }
+	noStat := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+
+	// Prefers PATH when present.
+	got := resolveLsofBinary(func(string) (string, error) { return "/custom/lsof", nil }, noStat)
+	if got != "/custom/lsof" {
+		t.Fatalf("resolveLsofBinary (in PATH) = %q, want /custom/lsof", got)
+	}
+
+	// Falls back to /usr/sbin/lsof when PATH omits sbin (e.g. macOS tmux).
+	got = resolveLsofBinary(notFound, func(p string) (os.FileInfo, error) {
+		if p == "/usr/sbin/lsof" {
+			return fakeFileInfo{name: "lsof", mode: 0o755}, nil
+		}
+		return nil, os.ErrNotExist
+	})
+	if got != "/usr/sbin/lsof" {
+		t.Fatalf("resolveLsofBinary (fallback) = %q, want /usr/sbin/lsof", got)
+	}
+
+	// Skips directories and non-executable files.
+	got = resolveLsofBinary(notFound, func(p string) (os.FileInfo, error) {
+		switch p {
+		case "/usr/sbin/lsof":
+			return fakeFileInfo{name: "lsof", mode: 0o755, dir: true}, nil
+		case "/sbin/lsof":
+			return fakeFileInfo{name: "lsof", mode: 0o644}, nil
+		case "/usr/bin/lsof":
+			return fakeFileInfo{name: "lsof", mode: 0o755}, nil
+		}
+		return nil, os.ErrNotExist
+	})
+	if got != "/usr/bin/lsof" {
+		t.Fatalf("resolveLsofBinary (skip non-exec/dir) = %q, want /usr/bin/lsof", got)
+	}
+
+	// Returns empty string when lsof is unavailable everywhere.
+	if got := resolveLsofBinary(notFound, noStat); got != "" {
+		t.Fatalf("resolveLsofBinary (missing) = %q, want empty", got)
+	}
+}
+
+func TestListeningPortsByPIDWithoutSbinInPATH(t *testing.T) {
+	if _, err := os.Stat("/usr/sbin/lsof"); err != nil {
+		t.Skip("/usr/sbin/lsof not present on this host")
+	}
+	t.Setenv("PATH", "/bin:/usr/bin")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	byPID := ListeningPortsByPID(context.Background())
+	if !slices.Contains(byPID[os.Getpid()], port) {
+		t.Fatalf("ListeningPortsByPID()[%d] = %v, want it to contain %d", os.Getpid(), byPID[os.Getpid()], port)
 	}
 }

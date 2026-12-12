@@ -3,6 +3,8 @@ package proc
 import (
 	"bytes"
 	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -12,17 +14,49 @@ import (
 	"github.com/danhper/tmux-agents/internal/state"
 )
 
+// lsofFallbackPaths covers standard sbin/bin locations where lsof lives when
+// minimal or custom PATH values (e.g. macOS tmux environments without /usr/sbin)
+// omit it.
+var lsofFallbackPaths = []string{
+	"/usr/sbin/lsof",
+	"/sbin/lsof",
+	"/usr/bin/lsof",
+	"/usr/local/bin/lsof",
+	"/opt/homebrew/bin/lsof",
+}
+
+func resolveLsofBinary(lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) string {
+	if p, err := lookPath("lsof"); err == nil && p != "" {
+		return p
+	}
+	for _, candidate := range lsofFallbackPaths {
+		info, err := stat(candidate)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return ""
+}
+
 // ListeningPortsByPID queries `lsof -iTCP -sTCP:LISTEN -nP -F pn` and returns a map of PID -> ports.
 func ListeningPortsByPID(ctx context.Context) map[int][]int {
+	lsofBin := resolveLsofBinary(exec.LookPath, os.Stat)
+	if lsofBin == "" {
+		return nil
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, "lsof", "-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pn")
+	cmd := exec.CommandContext(ctx, lsofBin, "-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pn")
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil && stdout.Len() == 0 {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return map[int][]int{}
+		}
 		return nil
 	}
 	return ParseLsofPorts(stdout.String())
