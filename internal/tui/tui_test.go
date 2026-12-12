@@ -686,3 +686,41 @@ func TestCmdRefreshScopesToSelfWindow(t *testing.T) {
 		t.Fatalf("expected window @2 sidebar to have no agent selected and default to TabGit, got idx=%d tab=%v", m.SelectedIdx, m.ActiveTab())
 	}
 }
+
+func TestUpdateBannerRendersWhenNewerVersionAvailable(t *testing.T) {
+	m := makeTestModel(40, 20, nil)
+	m.Version = "v0.1.0"
+
+	// Same or older version should not display a banner.
+	m.Update(updateResultMsg{latestVersion: "v0.1.0"})
+	if m.UpdateAvailable != "" {
+		t.Fatalf("expected empty UpdateAvailable for same version, got %q", m.UpdateAvailable)
+	}
+	linesWithout := strings.Split(m.RenderString(), "\n")
+	if len(linesWithout) != m.Height {
+		t.Fatalf("expected %d lines without banner, got %d", m.Height, len(linesWithout))
+	}
+
+	// Newer version renders a 1-line footer while preserving exact viewport height.
+	m.Update(updateResultMsg{latestVersion: "v0.2.0"})
+	if m.UpdateAvailable != "v0.2.0" {
+		t.Fatalf("expected UpdateAvailable=v0.2.0, got %q", m.UpdateAvailable)
+	}
+	rendered := m.RenderString()
+	lines := strings.Split(rendered, "\n")
+	if len(lines) != m.Height {
+		t.Fatalf("expected %d lines with banner, got %d", m.Height, len(lines))
+	}
+	footer := ansi.Strip(lines[len(lines)-1])
+	if !strings.Contains(footer, "v0.2.0") || !strings.Contains(footer, "self-update") {
+		t.Fatalf("expected update hint in footer, got %q", footer)
+	}
+
+	// Narrow width degrades cleanly without overflowing.
+	m.Width = 20
+	narrowLines := strings.Split(m.RenderString(), "\n")
+	narrowFooter := ansi.Strip(narrowLines[len(narrowLines)-1])
+	if !strings.Contains(narrowFooter, "v0.2.0") {
+		t.Fatalf("expected version in narrow footer, got %q", narrowFooter)
+	}
+}

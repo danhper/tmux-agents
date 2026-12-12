@@ -95,6 +95,33 @@ func (m *Model) renderRepoHeader(width int) (string, int, int) {
 	return strings.Repeat(" ", pad) + style.Render(text), pad, width
 }
 
+func (m *Model) renderUpdateBanner(width int) string {
+	ver := strings.TrimSpace(m.UpdateAvailable)
+	if ver == "" {
+		return strings.Repeat(" ", width)
+	}
+	icon := lipgloss.NewStyle().Foreground(m.Theme.Accent).Bold(true).Render("↑")
+	verText := lipgloss.NewStyle().Foreground(m.Theme.Accent).Bold(true).Render(ver)
+	hintStyle := lipgloss.NewStyle().Foreground(m.Theme.TextMuted)
+
+	full := fmt.Sprintf(" ↑ %s · tmux-agents self-update", ver)
+	medium := fmt.Sprintf(" ↑ %s · self-update", ver)
+	short := fmt.Sprintf(" ↑ %s update", ver)
+
+	var line string
+	switch {
+	case displayWidth(full) <= width:
+		line = " " + icon + " " + verText + hintStyle.Render(" · tmux-agents self-update")
+	case displayWidth(medium) <= width:
+		line = " " + icon + " " + verText + hintStyle.Render(" · self-update")
+	case displayWidth(short) <= width:
+		line = " " + icon + " " + verText + hintStyle.Render(" update")
+	default:
+		line = " " + lipgloss.NewStyle().Foreground(m.Theme.Accent).Bold(true).Render(truncateWidth("↑ "+ver, max(1, width-1)))
+	}
+	return padRight(line, width)
+}
+
 type renderedPaneBlock struct {
 	paneIdx int // -1 for repo header
 	lines   []string

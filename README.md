@@ -62,6 +62,15 @@ just build
 run-shell '/path/to/tmux-agents/tmux-agents.tmux'
 ```
 
+### Updating
+
+When a newer GitHub release is available, the sidebar TUI shows a compact footer banner (`↑ vX.Y.Z · tmux-agents self-update`, cached for 6 hours; set `TMUX_AGENTS_NO_UPDATE_CHECK=1` to disable).
+
+```bash
+tmux-agents self-update --dry-run  # preview available update without changing files
+tmux-agents self-update            # download, verify SHA-256, and replace binary
+```
+
 ## Agent Hook Setup
 
 Each agent can be configured with a single idempotent command (existing configs are preserved and backed up to `.bak`):

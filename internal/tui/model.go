@@ -20,6 +20,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/theme"
 	"github.com/danhper/tmux-agents/internal/tmux"
+	"github.com/danhper/tmux-agents/internal/update"
 )
 
 // StatusFilter filters displayed agent panes by operational state.
@@ -132,6 +133,7 @@ type (
 	tickGitMsg       struct{}
 	tickSessionsMsg  struct{}
 	tickCodexMsg     struct{}
+	tickUpdateMsg    struct{}
 	fsChangedMsg     struct{}
 	sigUSR1Msg       struct{}
 
@@ -161,20 +163,25 @@ type (
 	codexResultMsg struct {
 		threads map[string]codexdaemon.Thread
 	}
+	updateResultMsg struct {
+		latestVersion string
+	}
 )
 
 // Model implements tea.Model for the tmux-agents sidebar TUI.
 type Model struct {
-	Store      *state.Store
-	Tmux       *tmux.Client
-	Git        *gitinfo.Poller
-	Sessions   *sessions.Scanner
-	Theme      theme.ColorTheme
-	Icons      theme.StatusIcons
-	Version    string
-	SelfPaneID string
-	Now        func() time.Time
-	Location   *time.Location
+	Store           *state.Store
+	Tmux            *tmux.Client
+	Git             *gitinfo.Poller
+	Sessions        *sessions.Scanner
+	Theme           theme.ColorTheme
+	Icons           theme.StatusIcons
+	Version         string
+	SelfPaneID      string
+	UpdateAvailable string
+	UpdateChecker   func(context.Context) (string, error)
+	Now             func() time.Time
+	Location        *time.Location
 
 	Width        int
 	Height       int
@@ -257,6 +264,17 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 			m.watcher = w
 		}
 	}
+	if !update.IsDevVersion(version) && strings.TrimSpace(os.Getenv("TMUX_AGENTS_NO_UPDATE_CHECK")) == "" {
+		m.UpdateChecker = func(ctx context.Context) (string, error) {
+			res, err := update.CheckCached(ctx, update.CheckOptions{
+				CurrentVersion: version,
+			})
+			if err != nil {
+				return "", err
+			}
+			return res.LatestVersion, nil
+		}
+	}
 	return m
 }
 
@@ -297,6 +315,12 @@ func (m *Model) Init() tea.Cmd {
 	}
 	if m.watcher != nil {
 		cmds = append(cmds, waitForFS(m.watcher.Events()))
+	}
+	if m.UpdateChecker != nil {
+		cmds = append(cmds,
+			m.cmdCheckUpdate(),
+			tea.Tick(update.DefaultCacheTTL, func(time.Time) tea.Msg { return tickUpdateMsg{} }),
+		)
 	}
 	return tea.Batch(cmds...)
 }
@@ -466,6 +490,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cmdPollCodex(),
 			tea.Tick(2*time.Second, func(time.Time) tea.Msg { return tickCodexMsg{} }),
 		)
+
+	case tickUpdateMsg:
+		if m.UpdateChecker == nil {
+			return m, nil
+		}
+		return m, tea.Batch(
+			m.cmdCheckUpdate(),
+			tea.Tick(update.DefaultCacheTTL, func(time.Time) tea.Msg { return tickUpdateMsg{} }),
+		)
+
+	case updateResultMsg:
+		if msg.latestVersion != "" && update.IsNewer(m.Version, msg.latestVersion) {
+			m.UpdateAvailable = msg.latestVersion
+		} else {
+			m.UpdateAvailable = ""
+		}
+		return m, nil
 
 	case codexResultMsg:
 		m.codexThreads = msg.threads
@@ -726,8 +767,9 @@ func (m *Model) handleMouseClick(ev tea.Mouse) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleMouseWheel(ev tea.Mouse) (tea.Model, tea.Cmd) {
+	updateH := m.updateBannerHeight()
 	bottomH := m.effectiveBottomHeight()
-	inBottom := bottomH > 0 && ev.Y >= m.Height-bottomH
+	inBottom := bottomH > 0 && ev.Y >= m.Height-updateH-bottomH && ev.Y < m.Height-updateH
 
 	switch ev.Button {
 	case tea.MouseWheelUp:
@@ -759,11 +801,12 @@ func (m *Model) RenderString() string {
 		h = 4
 	}
 
+	updateH := m.updateBannerHeight()
 	bottomH := m.effectiveBottomHeight()
-	topListH := h - 2 - bottomH
+	topListH := h - 2 - updateH - bottomH
 	if topListH < 1 {
 		topListH = 1
-		bottomH = max(0, h-2-topListH)
+		bottomH = max(0, h-2-updateH-topListH)
 	}
 
 	row0, fHits := m.renderFilterBar(w)
@@ -785,6 +828,10 @@ func (m *Model) RenderString() string {
 		lines = append(lines, bottomLines...)
 	}
 
+	if updateH == 1 {
+		lines = append(lines, m.renderUpdateBanner(w))
+	}
+
 	if m.Popup == PopupRepo {
 		lines, m.popupBounds = m.overlayRepoPopup(lines, w)
 	}
@@ -799,11 +846,19 @@ func (m *Model) View() tea.View {
 	return v
 }
 
+func (m *Model) updateBannerHeight() int {
+	if m.UpdateAvailable != "" && m.Height >= 5 {
+		return 1
+	}
+	return 0
+}
+
 func (m *Model) effectiveBottomHeight() int {
-	if m.BottomHeight <= 0 || m.Height < 8 {
+	updateH := m.updateBannerHeight()
+	if m.BottomHeight <= 0 || m.Height < 8+updateH {
 		return 0
 	}
-	maxBottom := m.Height - 4
+	maxBottom := m.Height - 4 - updateH
 	if maxBottom < 3 {
 		return 0
 	}
@@ -1459,5 +1514,21 @@ func (m *Model) cmdPollCodex() tea.Cmd {
 			return nil
 		}
 		return codexResultMsg{threads: threads}
+	}
+}
+
+func (m *Model) cmdCheckUpdate() tea.Cmd {
+	checker := m.UpdateChecker
+	if checker == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		latest, err := checker(ctx)
+		if err != nil || strings.TrimSpace(latest) == "" {
+			return nil
+		}
+		return updateResultMsg{latestVersion: strings.TrimSpace(latest)}
 	}
 }

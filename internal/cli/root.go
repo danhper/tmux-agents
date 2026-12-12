@@ -20,6 +20,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/tmux"
 	"github.com/danhper/tmux-agents/internal/tui"
+	"github.com/danhper/tmux-agents/internal/update"
 )
 
 // Version is set via -ldflags "-X github.com/danhper/tmux-agents/internal/cli.Version=..."
@@ -76,6 +77,7 @@ func NewRootCmd(streams IO) *cobra.Command {
 	root.AddCommand(
 		newVersionCmd(streams),
 		newInitCmd(streams),
+		newSelfUpdateCmd(streams),
 		newHookCmd(streams),
 		newSetupCmd(streams),
 		newToggleCmd(streams),
@@ -143,6 +145,59 @@ func newInitCmd(streams IO) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&printOnly, "print", false, "Print the embedded tmux configuration without loading it into tmux")
 	cmd.Flags().StringVar(&binaryFlag, "binary", "", "Binary path to store in @agent_sidebar_bin (default: current executable)")
+	return cmd
+}
+
+func newSelfUpdateCmd(streams IO) *cobra.Command {
+	var dryRun bool
+	var force bool
+	var targetVersion string
+	var binaryFlag string
+
+	cmd := &cobra.Command{
+		Use:   "self-update",
+		Short: "Update tmux-agents to the latest GitHub release",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			res, err := update.Run(cmd.Context(), update.Options{
+				CurrentVersion: ResolvedVersion(),
+				TargetVersion:  targetVersion,
+				DryRun:         dryRun,
+				Force:          force,
+				BinaryPath:     binaryFlag,
+				APIBaseURL:     streams.Getenv("TMUX_AGENTS_UPDATE_API_URL"),
+				Getenv:         streams.Getenv,
+			})
+			if err != nil {
+				return err
+			}
+			if res.DryRun {
+				fmt.Fprintf(streams.Out, "Current version: %s\n", res.CurrentVersion)
+				if res.NeedsUpdate {
+					fmt.Fprintf(streams.Out, "Target version:  %s\n", res.LatestVersion)
+					fmt.Fprintf(streams.Out, "Target binary:   %s\n", res.BinaryPath)
+					fmt.Fprintf(streams.Out, "Asset:           %s\n", res.AssetName)
+					fmt.Fprintf(streams.Out, "Download URL:    %s\n", res.AssetURL)
+					fmt.Fprintf(streams.Out, "Dry run: would download, verify SHA-256 checksum, and replace %s.\n", res.BinaryPath)
+				} else {
+					fmt.Fprintf(streams.Out, "Latest version:  %s\n", res.LatestVersion)
+					fmt.Fprintln(streams.Out, "Already up to date (dry run).")
+				}
+				return nil
+			}
+			if !res.Updated {
+				fmt.Fprintf(streams.Out, "tmux-agents is already up to date (%s).\n", res.CurrentVersion)
+				return nil
+			}
+			fmt.Fprintf(streams.Out, "Updated tmux-agents from %s to %s (%s).\n", res.CurrentVersion, res.LatestVersion, res.BinaryPath)
+			fmt.Fprintln(streams.Out, "Run `tmux-agents init` (or reload tmux) and restart open sidebars to use the new version.")
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Check for updates and print planned actions without modifying any files")
+	cmd.Flags().BoolVar(&force, "force", false, "Reinstall even if already on the target version")
+	cmd.Flags().StringVar(&targetVersion, "version", "", "Install a specific release tag (e.g. v0.2.0) instead of latest")
+	cmd.Flags().StringVar(&binaryFlag, "binary", "", "Target binary path to replace (default: current executable)")
 	return cmd
 }
 
