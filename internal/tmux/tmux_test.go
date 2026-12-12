@@ -3,9 +3,12 @@ package tmux
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeRunner struct {
@@ -90,7 +93,7 @@ func TestAutoCloseGuardsSharedMultiClientSession(t *testing.T) {
 
 func TestToggleCreatesAndKillsSidebar(t *testing.T) {
 	r := &fakeRunner{responses: map[string]string{
-		"list-panes -t @1": "%1" + fieldSep + "" + fieldSep + "1",
+		"list-panes -t @1": "%1" + fieldSep + "",
 		"show-options -g":  "@sidebar_position left\n@sidebar_width 28\n",
 		"split-window":     "%9",
 	}}
@@ -100,21 +103,20 @@ func TestToggleCreatesAndKillsSidebar(t *testing.T) {
 	}
 	sawSplit := false
 	sawRole := false
-	sawRestore := false
 	for _, call := range r.calls {
 		joined := strings.Join(call, " ")
-		if strings.HasPrefix(joined, "split-window -h -f -b -t @1 -l 28") {
+		if strings.HasPrefix(joined, "split-window -d -h -f -b -t @1 -l 28") {
 			sawSplit = true
 		}
 		if joined == "set-option -p -t %9 @pane_role sidebar" {
 			sawRole = true
 		}
-		if joined == "select-pane -t %1" {
-			sawRestore = true
+		if call[0] == "select-pane" {
+			t.Fatalf("unexpected select-pane call when using split-window -d: %v", call)
 		}
 	}
-	if !sawSplit || !sawRole || !sawRestore {
-		t.Fatalf("missing expected calls: split=%v role=%v restore=%v calls=%v", sawSplit, sawRole, sawRestore, r.calls)
+	if !sawSplit || !sawRole {
+		t.Fatalf("missing expected calls: split=%v role=%v calls=%v", sawSplit, sawRole, r.calls)
 	}
 }
 
@@ -193,5 +195,137 @@ func TestInitSetsBinaryAndSourcesEmbeddedConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(sourcedPath); !os.IsNotExist(err) {
 		t.Fatalf("expected temp config %s to be removed after Init, stat err=%v", sourcedPath, err)
+	}
+}
+
+type isolatedTmuxRunner struct {
+	socket string
+}
+
+func (r isolatedTmuxRunner) Run(ctx context.Context, args ...string) (string, error) {
+	fullArgs := append([]string{"-L", r.socket}, args...)
+	cmd := exec.CommandContext(ctx, "tmux", fullArgs...)
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "TMUX=") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("tmux %s: %w (%s)", strings.Join(fullArgs, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSuffix(stdout.String(), "\n"), nil
+}
+
+func TestInitPreservesWindowNameOnSidebarFocus(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	ctx := context.Background()
+	r := isolatedTmuxRunner{socket: fmt.Sprintf("tmux-agents-test-%d-%d", os.Getpid(), time.Now().UnixNano())}
+	c := &Client{Runner: r}
+	t.Cleanup(func() {
+		_, _ = r.Run(ctx, "kill-server")
+	})
+
+	if _, err := r.Run(ctx, "-f", "/dev/null", "new-session", "-d", "-s", "main", "-c", "/tmp", "sleep 30"); err != nil {
+		t.Fatalf("start isolated tmux server: %v", err)
+	}
+
+	defaultFmt, err := r.Run(ctx, "show-option", "-gwv", "automatic-rename-format")
+	if err != nil {
+		t.Fatalf("read default automatic-rename-format: %v", err)
+	}
+
+	if err := c.Init(ctx, "/bin/true"); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	orig, err := r.Run(ctx, "show-option", "-gv", "@sidebar_orig_rename_format")
+	if err != nil {
+		t.Fatalf("read @sidebar_orig_rename_format: %v", err)
+	}
+	if orig != defaultFmt {
+		t.Fatalf("@sidebar_orig_rename_format = %q, want %q", orig, defaultFmt)
+	}
+
+	// Reloading Init must be idempotent and not overwrite @sidebar_orig_rename_format with the wrapper.
+	if err := c.Init(ctx, "/bin/true"); err != nil {
+		t.Fatalf("second Init: %v", err)
+	}
+	if origAfterReload, err := r.Run(ctx, "show-option", "-gv", "@sidebar_orig_rename_format"); err != nil || origAfterReload != defaultFmt {
+		t.Fatalf("after reload @sidebar_orig_rename_format = %q (err=%v), want %q", origAfterReload, err, defaultFmt)
+	}
+
+	// Create a sidebar pane running `cat` (distinct from pane 0's `sleep`).
+	sidebarPane, err := r.Run(ctx, "split-window", "-d", "-h", "-P", "-F", "#{pane_id}", "cat")
+	if err != nil {
+		t.Fatalf("split-window: %v", err)
+	}
+	if err := c.SetPaneOption(ctx, sidebarPane, OptPaneRole, RoleSidebar); err != nil {
+		t.Fatalf("set @pane_role: %v", err)
+	}
+
+	// Wait for pane 0 to rename the window to "sleep".
+	waitForWindowName := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			name, err := r.Run(ctx, "display-message", "-p", "#{window_name}")
+			if err == nil && name == want {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		got, _ := r.Run(ctx, "display-message", "-p", "#{window_name}")
+		t.Fatalf("window_name = %q, want %q", got, want)
+	}
+
+	_, _ = r.Run(ctx, "select-pane", "-t", sidebarPane)
+	_, _ = r.Run(ctx, "select-pane", "-t", ":.0")
+	waitForWindowName("sleep")
+
+	// Focusing the sidebar pane must keep the window name as "sleep" (not "cat").
+	if _, err := r.Run(ctx, "select-pane", "-t", sidebarPane); err != nil {
+		t.Fatalf("select sidebar pane: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got, err := r.Run(ctx, "display-message", "-p", "#{window_name}"); err != nil || got != "sleep" {
+		t.Fatalf("window_name while sidebar focused = %q (err=%v), want %q", got, err, "sleep")
+	}
+
+	// Custom user automatic-rename-format (including literal comma and quotes) must also be preserved.
+	customFmt := `#{pane_current_command},"#{b:pane_current_path}"`
+	if _, err := r.Run(ctx, "set-option", "-gw", "automatic-rename-format", customFmt); err != nil {
+		t.Fatalf("set custom automatic-rename-format: %v", err)
+	}
+	if err := c.Init(ctx, "/bin/true"); err != nil {
+		t.Fatalf("Init after custom format: %v", err)
+	}
+	if origCustom, err := r.Run(ctx, "show-option", "-gv", "@sidebar_orig_rename_format"); err != nil || origCustom != customFmt {
+		t.Fatalf("custom @sidebar_orig_rename_format = %q (err=%v), want %q", origCustom, err, customFmt)
+	}
+
+	_, _ = r.Run(ctx, "select-pane", "-t", ":.0")
+	waitForWindowName(`sleep,"tmp"`)
+
+	// Also verify @sidebar_pid preserves the window name even without @pane_role.
+	if err := c.SetPaneOption(ctx, sidebarPane, OptPaneRole, ""); err != nil {
+		t.Fatalf("clear @pane_role: %v", err)
+	}
+	if err := c.SetPaneOption(ctx, sidebarPane, OptSidebarPID, "99999"); err != nil {
+		t.Fatalf("set @sidebar_pid: %v", err)
+	}
+	if _, err := r.Run(ctx, "select-pane", "-t", sidebarPane); err != nil {
+		t.Fatalf("select sidebar pane (pid only): %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got, err := r.Run(ctx, "display-message", "-p", "#{window_name}"); err != nil || got != `sleep,"tmp"` {
+		t.Fatalf("window_name while @sidebar_pid pane focused = %q (err=%v), want %q", got, err, `sleep,"tmp"`)
 	}
 }
