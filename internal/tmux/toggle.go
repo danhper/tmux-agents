@@ -32,26 +32,22 @@ func (c *Client) Toggle(ctx context.Context, opts ToggleOptions) error {
 		return fmt.Errorf("empty window id")
 	}
 
-	out, err := c.Runner.Run(ctx, "list-panes", "-t", windowID, "-F", "#{pane_id}"+fieldSep+"#{@pane_role}"+fieldSep+"#{pane_active}")
+	out, err := c.Runner.Run(ctx, "list-panes", "-t", windowID, "-F", "#{pane_id}"+fieldSep+"#{@pane_role}")
 	if err != nil {
 		return err
 	}
 
 	var sidebarPanes []string
-	var activePane string
 	for _, line := range strings.Split(out, "\n") {
 		if line == "" {
 			continue
 		}
 		parts := strings.Split(line, fieldSep)
-		if len(parts) < 3 {
+		if len(parts) < 2 {
 			continue
 		}
 		if parts[1] == RoleSidebar {
 			sidebarPanes = append(sidebarPanes, parts[0])
-		}
-		if parts[2] == "1" {
-			activePane = parts[0]
 		}
 	}
 
@@ -91,7 +87,7 @@ func (c *Client) Toggle(ctx context.Context, opts ToggleOptions) error {
 		}
 	}
 
-	args := []string{"split-window", "-h", "-f"}
+	args := []string{"split-window", "-d", "-h", "-f"}
 	if position != "right" {
 		args = append(args, "-b")
 	}
@@ -109,9 +105,6 @@ func (c *Client) Toggle(ctx context.Context, opts ToggleOptions) error {
 	newPaneID = strings.TrimSpace(newPaneID)
 	if newPaneID != "" {
 		_ = c.SetPaneOption(ctx, newPaneID, OptPaneRole, RoleSidebar)
-	}
-	if activePane != "" {
-		_, _ = c.Runner.Run(ctx, "select-pane", "-t", activePane)
 	}
 	return nil
 }
