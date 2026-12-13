@@ -49,6 +49,7 @@ func (Claude) Parse(eventName string, input map[string]any) *AgentEvent {
 		Cwd:            jsonStr(input, "cwd"),
 		PermissionMode: state.NormalizePermissionMode(jsonStr(input, "permission_mode")),
 		SessionID:      jsonStr(input, "session_id"),
+		TranscriptPath: jsonStr(input, "transcript_path"),
 		AgentID:        jsonStr(input, "agent_id"),
 		Worktree:       parseWorktree(input),
 	}
@@ -96,26 +97,32 @@ func (Claude) Parse(eventName string, input map[string]any) *AgentEvent {
 		return &base
 	case EventSubagentStart:
 		agentType := jsonStr(input, "agent_type")
-		if agentType == "" {
+		agentID := jsonStr(input, "agent_id")
+		if agentType == "" && agentID == "" {
 			return nil
 		}
 		return &AgentEvent{
-			Kind:      EventSubagentStart,
-			Agent:     state.AgentClaude,
-			AgentType: agentType,
-			AgentID:   jsonStr(input, "agent_id"),
+			Kind:           EventSubagentStart,
+			Agent:          state.AgentClaude,
+			SessionID:      base.SessionID,
+			TranscriptPath: base.TranscriptPath,
+			AgentType:      agentType,
+			AgentID:        agentID,
 		}
 	case EventSubagentStop:
 		agentType := jsonStr(input, "agent_type")
-		if agentType == "" {
+		agentID := jsonStr(input, "agent_id")
+		if agentType == "" && agentID == "" {
 			return nil
 		}
 		return &AgentEvent{
-			Kind:        EventSubagentStop,
-			Agent:       state.AgentClaude,
-			AgentType:   agentType,
-			AgentID:     jsonStr(input, "agent_id"),
-			LastMessage: jsonStr(input, "last_assistant_message"),
+			Kind:           EventSubagentStop,
+			Agent:          state.AgentClaude,
+			SessionID:      base.SessionID,
+			TranscriptPath: base.TranscriptPath,
+			AgentType:      agentType,
+			AgentID:        agentID,
+			LastMessage:    jsonStr(input, "last_assistant_message"),
 		}
 	case EventActivityLog:
 		toolName := jsonStr(input, "tool_name")

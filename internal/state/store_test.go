@@ -2,6 +2,9 @@ package state
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -165,5 +168,93 @@ func TestResolveWorkspaceCwd(t *testing.T) {
 				t.Fatalf("ResolveWorkspaceCwd(%q, %q, %v) = %q, want %q", tc.panePath, tc.hookCwd, tc.workspaces, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestStoreConcurrentUpdatePaneSerializesSubagents(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	const count = 40
+	var addWG sync.WaitGroup
+	for i := range count {
+		id := fmt.Sprintf("agent-%02d", i)
+		addWG.Add(1)
+		go func() {
+			defer addWG.Done()
+			if _, err := s.UpdatePane("%99", func(p *PaneState) {
+				p.Subagents = append(p.Subagents, Subagent{ID: id, Type: "general-purpose"})
+			}); err != nil {
+				t.Errorf("add %s: %v", id, err)
+			}
+		}()
+	}
+	addWG.Wait()
+
+	ps, err := s.ReadPane("%99")
+	if err != nil || ps == nil {
+		t.Fatalf("ReadPane after adds: err=%v ps=%v", err, ps)
+	}
+	if len(ps.Subagents) != count {
+		t.Fatalf("expected %d subagents after concurrent adds, got %d", count, len(ps.Subagents))
+	}
+
+	var rmWG sync.WaitGroup
+	for i := range count {
+		id := fmt.Sprintf("agent-%02d", i)
+		rmWG.Add(1)
+		go func() {
+			defer rmWG.Done()
+			if _, err := s.UpdatePane("%99", func(p *PaneState) {
+				next := p.Subagents[:0]
+				for _, sa := range p.Subagents {
+					if sa.ID != id {
+						next = append(next, sa)
+					}
+				}
+				p.Subagents = next
+			}); err != nil {
+				t.Errorf("remove %s: %v", id, err)
+			}
+		}()
+	}
+	rmWG.Wait()
+
+	ps, err = s.ReadPane("%99")
+	if err != nil || ps == nil {
+		t.Fatalf("ReadPane after removes: err=%v ps=%v", err, ps)
+	}
+	if len(ps.Subagents) != 0 {
+		t.Fatalf("expected 0 subagents after concurrent removes, got %+v", ps.Subagents)
+	}
+}
+
+func TestStoreDeletePaneIfAndPruneDeadPanes(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := s.UpdatePane("%10", func(p *PaneState) {
+		p.Subagents = []Subagent{{ID: "sa-1", Type: "general-purpose"}}
+	}); err != nil {
+		t.Fatalf("UpdatePane: %v", err)
+	}
+
+	deleted, err := s.DeletePaneIf("%10", func(ps *PaneState) bool {
+		return ps == nil || len(ps.Subagents) == 0
+	})
+	if err != nil || deleted {
+		t.Fatalf("expected DeletePaneIf to preserve pane with active subagent, got deleted=%v err=%v", deleted, err)
+	}
+
+	s.PruneDeadPanes(map[string]bool{"%20": true})
+	if ps, _ := s.ReadPane("%10"); ps != nil {
+		t.Fatalf("expected dead pane pruned, got %+v", ps)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "locks", "_10.pane.lock")); !os.IsNotExist(err) {
+		t.Fatalf("expected dead pane lock pruned, stat err=%v", err)
 	}
 }

@@ -43,6 +43,7 @@ type AgentEvent struct {
 	WorkspacePaths []string
 	PermissionMode state.PermissionMode
 	SessionID      string
+	TranscriptPath string
 	Source         string
 	Prompt         string
 	LastMessage    string

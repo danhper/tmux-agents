@@ -12,7 +12,7 @@ const (
 	maxDecodeBytes  = 2 * 1024 * 1024 // 2 MiB full JSON decode cap
 	maxPayloadKey   = 64
 	maxPayloadValue = 4096
-	stdinTimeout    = 300 * time.Millisecond
+	stdinTimeout    = 2 * time.Second
 )
 
 // ReadPayload reads a JSON object from r with bounded memory and an optional TTY/deadline guard.
@@ -47,7 +47,7 @@ func ReadPayload(r io.Reader) map[string]any {
 		"cwd", "permission_mode", "source", "prompt", "last_assistant_message",
 		"last_message", "lastUserInput", "text", "notification_type", "wait_reason",
 		"error", "error_type", "error_message", "error_details", "status",
-		"terminationReason", "transcriptPath", "tool_name", "toolName",
+		"terminationReason", "transcriptPath", "transcript_path", "tool_name", "toolName",
 		"agent_id", "agent_type", "end_reason", "reason", "cursor_version",
 		"task_id", "task_subject",
 	)

@@ -1517,33 +1517,33 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 			// Codex daemon thread mapping (strictly via pane title UUID + live codex daemon client).
 			if snap != nil && snap.HasCodexDaemonClient(lp.PanePID) && len(codexThreads) > 0 {
 				if th, ok := codexdaemon.ThreadForTitle(lp.Title, codexThreads); ok {
-					if ps == nil {
-						ps = &state.PaneState{PaneID: lp.PaneID}
+					if updated, err := store.UpdatePane(lp.PaneID, func(p *state.PaneState) {
+						if p.SessionID != "" && p.SessionID != th.ID {
+							// Thread switched in this pane: reset transient fields & activity.
+							p.Prompt = ""
+							p.PromptSource = ""
+							p.LatestResponse = ""
+							p.StartedAt = 0
+							p.Subagents = nil
+							p.BgCmd = ""
+							_ = store.ClearActivity(lp.PaneID)
+						}
+						p.Agent = state.AgentCodex
+						p.CodexDaemon = true
+						p.SessionID = th.ID
+						p.Status = th.Status
+						p.WaitReason = th.WaitReason
+						p.Attention = th.Status == state.StatusWaiting || th.Status == state.StatusError
+						if th.Cwd != "" {
+							p.Cwd = th.Cwd
+						}
+						if p.Prompt == "" && th.Preview != "" {
+							p.Prompt = strings.Join(strings.Fields(th.Preview), " ")
+							p.PromptSource = "user"
+						}
+					}); err == nil && updated != nil {
+						ps = updated
 					}
-					if ps.SessionID != "" && ps.SessionID != th.ID {
-						// Thread switched in this pane: reset transient fields & activity.
-						ps.Prompt = ""
-						ps.PromptSource = ""
-						ps.LatestResponse = ""
-						ps.StartedAt = 0
-						ps.Subagents = nil
-						ps.BgCmd = ""
-						_ = store.ClearActivity(lp.PaneID)
-					}
-					ps.Agent = state.AgentCodex
-					ps.CodexDaemon = true
-					ps.SessionID = th.ID
-					ps.Status = th.Status
-					ps.WaitReason = th.WaitReason
-					ps.Attention = th.Status == state.StatusWaiting || th.Status == state.StatusError
-					if th.Cwd != "" {
-						ps.Cwd = th.Cwd
-					}
-					if ps.Prompt == "" && th.Preview != "" {
-						ps.Prompt = strings.Join(strings.Fields(th.Preview), " ")
-						ps.PromptSource = "user"
-					}
-					_ = store.WritePane(ps)
 				}
 			}
 
@@ -1570,18 +1570,27 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 					Cwd:    lp.CurrentPath,
 				}
 			}
+			if slowSweep && paneState.BgCmd != "" && snap != nil && !snap.HasBgCommand(lp.PanePID, paneState.BgCmd) {
+				staleBgCmd := paneState.BgCmd
+				if updated, err := store.UpdatePane(lp.PaneID, func(p *state.PaneState) {
+					if p.BgCmd == staleBgCmd {
+						p.BgCmd = ""
+						if p.Status == state.StatusBackground {
+							p.Status = state.StatusIdle
+						}
+					}
+				}); err == nil && updated != nil {
+					paneState = *updated
+				}
+			}
+			if slowSweep && paneState.Agent == state.AgentClaude && len(paneState.Subagents) > 0 {
+				reconcileClaudeSubagents(store, lp.PaneID, &paneState)
+			}
 			if paneState.Agent == state.AgentUnknown {
 				paneState.Agent = detectedAgent
 			}
 			if paneState.PermissionMode == state.PermDefault && snap != nil {
 				paneState.PermissionMode = snap.InferPermissionMode(lp.PanePID, paneState.Agent)
-			}
-			if slowSweep && paneState.BgCmd != "" && snap != nil && !snap.HasBgCommand(lp.PanePID, paneState.BgCmd) {
-				paneState.BgCmd = ""
-				if paneState.Status == state.StatusBackground {
-					paneState.Status = state.StatusIdle
-				}
-				_ = store.WritePane(&paneState)
 			}
 
 			cwd := state.ResolveWorkspaceCwd(lp.CurrentPath, paneState.Cwd, paneState.WorkspacePaths)

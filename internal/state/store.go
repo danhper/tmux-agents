@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -25,6 +26,7 @@ type Store struct {
 	root        string
 	panesDir    string
 	activityDir string
+	locksDir    string
 }
 
 // DefaultDir computes the server-scoped runtime state directory.
@@ -65,12 +67,16 @@ func Open(dir string) (*Store, error) {
 		root:        dir,
 		panesDir:    filepath.Join(dir, "panes"),
 		activityDir: filepath.Join(dir, "activity"),
+		locksDir:    filepath.Join(dir, "locks"),
 	}
 	if err := os.MkdirAll(s.panesDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create panes dir: %w", err)
 	}
 	if err := os.MkdirAll(s.activityDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create activity dir: %w", err)
+	}
+	if err := os.MkdirAll(s.locksDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create locks dir: %w", err)
 	}
 	return s, nil
 }
@@ -99,6 +105,39 @@ func (s *Store) panePath(paneID string) string {
 
 func (s *Store) activityPath(paneID string) string {
 	return filepath.Join(s.activityDir, encodePaneID(paneID)+".jsonl")
+}
+
+func (s *Store) paneLockPath(paneID string) string {
+	return filepath.Join(s.locksDir, encodePaneID(paneID)+".pane.lock")
+}
+
+func (s *Store) activityLockPath(paneID string) string {
+	return filepath.Join(s.locksDir, encodePaneID(paneID)+".activity.lock")
+}
+
+// withFileLock acquires an exclusive advisory flock on lockPath for the duration of fn.
+// Each call opens its own file descriptor so flock serializes both cross-process hooks
+// and concurrent goroutines within the same process.
+func withFileLock(lockPath string, fn func() error) error {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	fd := int(f.Fd())
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(fd, syscall.LOCK_UN) }()
+
+	return fn()
 }
 
 // ReadPane loads a single pane's persisted state. Returns (nil, nil) if absent.
@@ -147,11 +186,17 @@ func (s *Store) ReadAllPanes() (map[string]*PaneState, error) {
 	return out, nil
 }
 
-// WritePane atomically writes a pane's state to disk.
+// WritePane atomically writes a pane's state to disk under the pane lock.
 func (s *Store) WritePane(ps *PaneState) error {
 	if ps == nil || ps.PaneID == "" {
 		return errors.New("pane state missing pane_id")
 	}
+	return withFileLock(s.paneLockPath(ps.PaneID), func() error {
+		return s.writePaneUnlocked(ps)
+	})
+}
+
+func (s *Store) writePaneUnlocked(ps *PaneState) error {
 	if ps.UpdatedAt == 0 {
 		ps.UpdatedAt = time.Now().Unix()
 	}
@@ -163,40 +208,79 @@ func (s *Store) WritePane(ps *PaneState) error {
 }
 
 // UpdatePane loads the current state for paneID (or initializes a new one),
-// invokes fn, and atomically writes the updated state.
+// invokes fn, and atomically writes the updated state while holding the pane lock.
 func (s *Store) UpdatePane(paneID string, fn func(*PaneState)) (*PaneState, error) {
-	ps, err := s.ReadPane(paneID)
-	if err != nil || ps == nil {
-		ps = &PaneState{PaneID: paneID}
+	if paneID == "" {
+		return nil, errors.New("pane state missing pane_id")
 	}
-	fn(ps)
-	ps.PaneID = paneID
-	ps.UpdatedAt = time.Now().Unix()
-	if err := s.WritePane(ps); err != nil {
+	var out *PaneState
+	err := withFileLock(s.paneLockPath(paneID), func() error {
+		ps, err := s.ReadPane(paneID)
+		if err != nil || ps == nil {
+			ps = &PaneState{PaneID: paneID}
+		}
+		fn(ps)
+		ps.PaneID = paneID
+		ps.UpdatedAt = time.Now().Unix()
+		if err := s.writePaneUnlocked(ps); err != nil {
+			return err
+		}
+		out = ps
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return ps, nil
+	return out, nil
 }
 
 // DeletePane removes both the pane state file and its activity log.
 func (s *Store) DeletePane(paneID string) error {
-	var firstErr error
-	if err := os.Remove(s.panePath(paneID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		firstErr = err
+	_, err := s.DeletePaneIf(paneID, nil)
+	return err
+}
+
+// DeletePaneIf atomically checks cond against the current pane state (under the pane lock)
+// and deletes both the pane state file and its activity log if cond is nil or returns true.
+func (s *Store) DeletePaneIf(paneID string, cond func(*PaneState) bool) (bool, error) {
+	if paneID == "" {
+		return false, nil
 	}
-	if err := os.Remove(s.activityPath(paneID)); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
+	deleted := false
+	err := withFileLock(s.paneLockPath(paneID), func() error {
+		if cond != nil {
+			ps, _ := s.ReadPane(paneID)
+			if !cond(ps) {
+				return nil
+			}
+		}
+		return withFileLock(s.activityLockPath(paneID), func() error {
+			var firstErr error
+			if err := os.Remove(s.panePath(paneID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				firstErr = err
+			}
+			if err := os.Remove(s.activityPath(paneID)); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				firstErr = err
+			}
+			deleted = firstErr == nil
+			return firstErr
+		})
+	})
+	return deleted, err
 }
 
 // ClearActivity deletes the activity log for paneID.
 func (s *Store) ClearActivity(paneID string) error {
-	err := os.Remove(s.activityPath(paneID))
-	if errors.Is(err, os.ErrNotExist) {
+	if paneID == "" {
 		return nil
 	}
-	return err
+	return withFileLock(s.activityLockPath(paneID), func() error {
+		err := os.Remove(s.activityPath(paneID))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
 }
 
 // AppendActivity appends an entry to paneID's activity log and trims the file when it grows past the cap.
@@ -213,21 +297,23 @@ func (s *Store) AppendActivity(paneID string, entry ActivityEntry) error {
 	}
 	line = append(line, '\n')
 
-	path := s.activityPath(paneID)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	_, writeErr := f.Write(line)
-	closeErr := f.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
+	return withFileLock(s.activityLockPath(paneID), func() error {
+		path := s.activityPath(paneID)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		_, writeErr := f.Write(line)
+		closeErr := f.Close()
+		if writeErr != nil {
+			return writeErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
 
-	return s.trimActivityIfNeeded(path)
+		return s.trimActivityIfNeeded(path)
+	})
 }
 
 func (s *Store) trimActivityIfNeeded(path string) error {
@@ -266,15 +352,40 @@ func (s *Store) ActivityModTime(paneID string) time.Time {
 	return info.ModTime()
 }
 
-// PruneDeadPanes removes state and activity files for pane IDs not in liveIDs.
+// PruneDeadPanes removes state, activity, and lock files for pane IDs not in liveIDs.
 func (s *Store) PruneDeadPanes(liveIDs map[string]bool) {
 	all, err := s.ReadAllPanes()
+	if err == nil {
+		for id := range all {
+			if !liveIDs[id] {
+				_ = s.DeletePane(id)
+			}
+		}
+	}
+	liveEncoded := make(map[string]bool, len(liveIDs))
+	for id := range liveIDs {
+		liveEncoded[encodePaneID(id)] = true
+	}
+	entries, err := os.ReadDir(s.locksDir)
 	if err != nil {
 		return
 	}
-	for id := range all {
-		if !liveIDs[id] {
-			_ = s.DeletePane(id)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		var enc string
+		switch {
+		case strings.HasSuffix(name, ".pane.lock"):
+			enc = strings.TrimSuffix(name, ".pane.lock")
+		case strings.HasSuffix(name, ".activity.lock"):
+			enc = strings.TrimSuffix(name, ".activity.lock")
+		default:
+			continue
+		}
+		if enc != "" && !liveEncoded[enc] {
+			_ = os.Remove(filepath.Join(s.locksDir, name))
 		}
 	}
 }
