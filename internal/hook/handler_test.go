@@ -3,7 +3,9 @@ package hook
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -245,5 +247,68 @@ func TestAgyMultiWorkspacePrefersPaneCurrentPath(t *testing.T) {
 	}
 	if len(ps.WorkspacePaths) != 2 || ps.WorkspacePaths[1] != "/work/tmux-agents" {
 		t.Fatalf("ps.WorkspacePaths = %v, want both workspaces", ps.WorkspacePaths)
+	}
+}
+
+func TestClaudeConcurrentSubagentStopsClearAllAndFlipIdle(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	envMap := map[string]string{"TMUX_PANE": "%42"}
+	run := func(ev, body string) {
+		var out bytes.Buffer
+		if err := Run(context.Background(), Env{
+			Store:        store,
+			NotifyConfig: &notify.Config{Enabled: false},
+			Getenv:       func(k string) string { return envMap[k] },
+			Now:          func() time.Time { return time.Unix(5000, 0) },
+			Stdin:        strings.NewReader(body),
+			Stdout:       &out,
+		}, "claude", ev); err != nil {
+			t.Errorf("Run(claude, %s): %v", ev, err)
+		}
+	}
+
+	run("user-prompt-submit", `{"cwd":"/repo","session_id":"s-par","transcript_path":"/tmp/claude/s-par.jsonl","prompt":"run eval"}`)
+
+	const count = 30
+	var startWG sync.WaitGroup
+	for i := range count {
+		id := fmt.Sprintf("a%016x", i)
+		startWG.Add(1)
+		go func() {
+			defer startWG.Done()
+			run("subagent-start", fmt.Sprintf(`{"agent_type":"general-purpose","agent_id":%q,"session_id":"s-par","transcript_path":"/tmp/claude/s-par.jsonl"}`, id))
+		}()
+	}
+	startWG.Wait()
+
+	// Parent finishes while subagents are still running.
+	run("stop", `{"cwd":"/repo","session_id":"s-par","transcript_path":"/tmp/claude/s-par.jsonl","last_assistant_message":"Waiting for subagents."}`)
+	ps, _ := store.ReadPane("%42")
+	if ps == nil || ps.Status != state.StatusRunning || len(ps.Subagents) != count || ps.TranscriptPath != "/tmp/claude/s-par.jsonl" {
+		t.Fatalf("unexpected state before concurrent stops: %+v", ps)
+	}
+
+	// All subagents stop concurrently (including one with empty agent_type to verify agent_id-only matching).
+	var stopWG sync.WaitGroup
+	for i := range count {
+		id := fmt.Sprintf("a%016x", i)
+		agentType := "general-purpose"
+		if i == 0 {
+			agentType = ""
+		}
+		stopWG.Add(1)
+		go func() {
+			defer stopWG.Done()
+			run("subagent-stop", fmt.Sprintf(`{"agent_type":%q,"agent_id":%q}`, agentType, id))
+		}()
+	}
+	stopWG.Wait()
+
+	ps, _ = store.ReadPane("%42")
+	if ps == nil || len(ps.Subagents) != 0 || ps.Status != state.StatusIdle || ps.StartedAt != 0 {
+		t.Fatalf("expected all subagents cleared and pane idle after concurrent stops, got %+v", ps)
 	}
 }

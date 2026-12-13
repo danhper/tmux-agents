@@ -133,8 +133,9 @@ func (m PermissionMode) Badge() string {
 
 // Subagent represents a live child agent attached to a parent pane.
 type Subagent struct {
-	ID   string `json:"id,omitempty"`
-	Type string `json:"type"`
+	ID        string `json:"id,omitempty"`
+	Type      string `json:"type"`
+	StartedAt int64  `json:"started_at,omitempty"`
 }
 
 // WorktreeMeta holds optional worktree metadata reported by an agent hook.
@@ -168,6 +169,7 @@ type PaneState struct {
 	PromptSource          string                  `json:"prompt_source,omitempty"` // "user" or "response"
 	LatestResponse        string                  `json:"latest_response,omitempty"`
 	SessionID             string                  `json:"session_id,omitempty"`
+	TranscriptPath        string                  `json:"transcript_path,omitempty"`
 	CodexDaemon           bool                    `json:"codex_daemon,omitempty"`
 	StartedAt             int64                   `json:"started_at,omitempty"`
 	ParentRunning         bool                    `json:"parent_running,omitempty"`

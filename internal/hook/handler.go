@@ -194,12 +194,11 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 
 	switch ev.Kind {
 	case adapter.EventSessionEnd:
-		ps, _ := env.Store.ReadPane(paneID)
-		// Subagent parent protection: don't wipe parent while child subagents are active.
-		if ps != nil && len(ps.Subagents) > 0 {
-			return
-		}
-		_ = env.Store.DeletePane(paneID)
+		// Subagent parent protection: atomically check under pane lock and don't wipe
+		// parent while child subagents are active.
+		_, _ = env.Store.DeletePaneIf(paneID, func(ps *state.PaneState) bool {
+			return ps == nil || len(ps.Subagents) == 0
+		})
 		return
 
 	case adapter.EventActivityLog:
@@ -228,7 +227,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 					p.Agent = ev.Agent
 				}
 				if ev.AgentID != "" {
-					upsertSubagent(p, ev.AgentID, ev.AgentType, now)
+					upsertSubagent(p, ev.AgentID, ev.AgentType, now, false)
 				} else if p.Status == "" || p.Status == state.StatusIdle {
 					p.Status = state.StatusRunning
 					if p.StartedAt == 0 {
@@ -243,7 +242,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		if spawnedSubagent || ev.ToolName == "EnterPlanMode" || ev.ToolName == "ExitPlanMode" || lbl.BgCmd != "" {
 			_, _ = env.Store.UpdatePane(paneID, func(p *state.PaneState) {
 				if spawnedSubagent {
-					upsertSubagent(p, ev.AgentID, ev.AgentType, now)
+					upsertSubagent(p, ev.AgentID, ev.AgentType, now, true)
 				}
 				switch ev.ToolName {
 				case "EnterPlanMode":
@@ -274,8 +273,19 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 	updated, err := env.Store.UpdatePane(paneID, func(p *state.PaneState) {
 		if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop {
 			updateMeta(p, ev, resolvedCwd, claudeCfgDir, codexHome)
-		} else if p.Agent == state.AgentUnknown && ev.Agent != state.AgentUnknown {
-			p.Agent = ev.Agent
+		} else {
+			if p.Agent == state.AgentUnknown && ev.Agent != state.AgentUnknown {
+				p.Agent = ev.Agent
+			}
+			if p.SessionID == "" && ev.SessionID != "" {
+				p.SessionID = ev.SessionID
+			}
+			if p.TranscriptPath == "" && ev.TranscriptPath != "" {
+				p.TranscriptPath = ev.TranscriptPath
+			}
+			if p.ClaudeConfigDir == "" && claudeCfgDir != "" {
+				p.ClaudeConfigDir = claudeCfgDir
+			}
 		}
 
 		switch ev.Kind {
@@ -396,7 +406,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 
 		case adapter.EventSubagentStart:
 			if ev.AgentType != "" || ev.AgentID != "" {
-				upsertSubagent(p, ev.AgentID, ev.AgentType, now)
+				upsertSubagent(p, ev.AgentID, ev.AgentType, now, true)
 			}
 
 		case adapter.EventSubagentStop:
@@ -453,7 +463,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 	}
 }
 
-func upsertSubagent(p *state.PaneState, id, agentType string, now int64) {
+func upsertSubagent(p *state.PaneState, id, agentType string, now int64, resetStart bool) {
 	if agentType == "" {
 		agentType = "subagent"
 	}
@@ -463,14 +473,18 @@ func upsertSubagent(p *state.PaneState, id, agentType string, now int64) {
 			if (p.Subagents[i].Type == "" || p.Subagents[i].Type == "subagent") && agentType != "subagent" {
 				p.Subagents[i].Type = agentType
 			}
+			if resetStart || p.Subagents[i].StartedAt == 0 {
+				p.Subagents[i].StartedAt = now
+			}
 			found = true
 			break
 		}
 	}
 	if !found {
 		p.Subagents = append(p.Subagents, state.Subagent{
-			ID:   id,
-			Type: agentType,
+			ID:        id,
+			Type:      agentType,
+			StartedAt: now,
 		})
 	}
 	if p.Status == "" || p.Status == state.StatusIdle || p.Status == state.StatusBackground {
@@ -496,6 +510,9 @@ func updateMeta(p *state.PaneState, ev *adapter.AgentEvent, resolvedCwd, claudeC
 	}
 	if ev.SessionID != "" {
 		p.SessionID = ev.SessionID
+	}
+	if ev.TranscriptPath != "" {
+		p.TranscriptPath = ev.TranscriptPath
 	}
 	if ev.Worktree != nil {
 		p.Worktree = ev.Worktree
