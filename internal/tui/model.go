@@ -683,13 +683,18 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "/":
 		if m.Tmux != nil {
+			selfPaneID := m.SelfPaneID
 			go func() {
 				ctx := context.Background()
 				bin := m.Tmux.GetGlobalOption(ctx, tmux.OptSidebarBin)
 				if bin == "" {
 					bin = "tmux-agents"
 				}
-				_, _ = m.Tmux.Runner.Run(ctx, "display-popup", "-E", "-w", "70%", "-h", "55%", "-b", "rounded", "-S", "fg=colour240", fmt.Sprintf("%q jump", bin))
+				jumpCmd := fmt.Sprintf("%q jump", bin)
+				if selfPaneID != "" {
+					jumpCmd = fmt.Sprintf("%q jump --pane %q", bin, selfPaneID)
+				}
+				_, _ = m.Tmux.Runner.Run(ctx, "display-popup", "-E", "-w", "70%", "-h", "55%", "-b", "rounded", "-S", "fg=colour240", jumpCmd)
 			}()
 		}
 		return m, nil
@@ -773,7 +778,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
 				m.lastActivePaneID = p.PaneID
 				m.sidebarFocused = false
-				_ = m.Tmux.FocusPane(context.Background(), p.SessionName, p.WindowID, p.PaneID)
+				_ = m.Tmux.FocusPaneWithOptions(context.Background(), tmux.FocusOptions{
+					SessionName:  p.SessionName,
+					WindowID:     p.WindowID,
+					PaneID:       p.PaneID,
+					SourcePaneID: m.SelfPaneID,
+				})
 				return m, m.cmdRefresh(false)
 			}
 		}
@@ -853,7 +863,12 @@ func (m *Model) handleMouseClick(ev tea.Mouse) (tea.Model, tea.Cmd) {
 			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
 				m.lastActivePaneID = p.PaneID
 				m.sidebarFocused = false
-				_ = m.Tmux.FocusPane(context.Background(), p.SessionName, p.WindowID, p.PaneID)
+				_ = m.Tmux.FocusPaneWithOptions(context.Background(), tmux.FocusOptions{
+					SessionName:  p.SessionName,
+					WindowID:     p.WindowID,
+					PaneID:       p.PaneID,
+					SourcePaneID: m.SelfPaneID,
+				})
 				cmds = append(cmds, m.cmdRefresh(false))
 			}
 			if m.ActiveTab() == TabGit {

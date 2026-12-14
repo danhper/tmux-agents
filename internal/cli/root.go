@@ -113,6 +113,7 @@ func runTUI(streams IO) error {
 		return err
 	}
 	tc := tmux.NewClient()
+	tc.Getenv = streams.Getenv
 	model := tui.NewModel(store, tc, paneID, ResolvedVersion())
 	defer model.Close()
 
@@ -352,13 +353,17 @@ func newSetStatusCmd(streams IO) *cobra.Command {
 }
 
 func newJumpCmd(streams IO) *cobra.Command {
-	return &cobra.Command{
+	var paneFlag string
+	var clientFlag string
+
+	cmd := &cobra.Command{
 		Use:   "jump",
 		Short: "Interactive fuzzy go-to-anything picker across all tmux panes (agents ranked first)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			tc := tmux.NewClient()
+			tc.Getenv = streams.Getenv
 			store, _ := state.Open(state.DefaultDir(streams.Getenv))
 			var codexThreads map[string]codexdaemon.Thread
 			if sock := codexdaemon.SocketPath(streams.Getenv); sock != "" {
@@ -381,11 +386,24 @@ func newJumpCmd(streams IO) *cobra.Command {
 				return err
 			}
 			if model.Chosen != nil {
-				return tc.FocusPane(ctx, model.Chosen.SessionName, model.Chosen.WindowID, model.Chosen.PaneID)
+				sourcePane := strings.TrimSpace(paneFlag)
+				if sourcePane == "" {
+					sourcePane = strings.TrimSpace(streams.Getenv("TMUX_PANE"))
+				}
+				return tc.FocusPaneWithOptions(ctx, tmux.FocusOptions{
+					SessionName:  model.Chosen.SessionName,
+					WindowID:     model.Chosen.WindowID,
+					PaneID:       model.Chosen.PaneID,
+					SourcePaneID: sourcePane,
+					SourceClient: strings.TrimSpace(clientFlag),
+				})
 			}
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&paneFlag, "pane", "", "Originating tmux pane ID (defaults to $TMUX_PANE)")
+	cmd.Flags().StringVar(&clientFlag, "client", "", "Originating tmux client TTY")
+	return cmd
 }
 
 func newUsageCmd(streams IO) *cobra.Command {

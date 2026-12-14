@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/danhper/tmux-agents/internal/termfocus"
 )
 
 const fieldSep = "\x1f"
@@ -49,12 +52,25 @@ func (r ExecRunner) Run(ctx context.Context, args ...string) (string, error) {
 
 // Client wraps tmux operations over a Runner.
 type Client struct {
-	Runner Runner
+	Runner  Runner
+	Focuser TerminalFocuser
+	Getenv  func(string) string
 }
 
 // NewClient constructs a Client backed by the system tmux binary.
 func NewClient() *Client {
-	return &Client{Runner: ExecRunner{}}
+	return &Client{
+		Runner:  ExecRunner{},
+		Focuser: &termfocus.Focuser{},
+		Getenv:  os.Getenv,
+	}
+}
+
+func (c *Client) getenv(name string) string {
+	if c != nil && c.Getenv != nil {
+		return c.Getenv(name)
+	}
+	return os.Getenv(name)
 }
 
 var listPanesFormat = strings.Join([]string{
@@ -212,29 +228,6 @@ func (c *Client) SetPaneOption(ctx context.Context, paneID, name, value string) 
 		return err
 	}
 	_, err := c.Runner.Run(ctx, "set-option", "-p", "-t", paneID, name, value)
-	return err
-}
-
-// FocusPane switches the tmux client/window/pane to target the given pane.
-func (c *Client) FocusPane(ctx context.Context, sessionName, windowID, paneID string) error {
-	if sessionName != "" {
-		_ = c.switchClient(ctx, sessionName)
-	}
-	if windowID != "" {
-		if _, err := c.Runner.Run(ctx, "select-window", "-t", windowID); err != nil {
-			return err
-		}
-	}
-	if paneID != "" {
-		if _, err := c.Runner.Run(ctx, "select-pane", "-t", paneID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *Client) switchClient(ctx context.Context, sessionName string) error {
-	_, err := c.Runner.Run(ctx, "switch-client", "-t", sessionName)
 	return err
 }
 
