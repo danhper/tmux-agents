@@ -12,6 +12,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/goldentest"
 	"github.com/danhper/tmux-agents/internal/state"
+	"github.com/danhper/tmux-agents/internal/termfocus"
 	"github.com/danhper/tmux-agents/internal/theme"
 	"github.com/danhper/tmux-agents/internal/tmux"
 	"github.com/danhper/tmux-agents/internal/usage"
@@ -1063,5 +1064,104 @@ func TestAgentHarnessMetaLabel(t *testing.T) {
 	}, 32, false)
 	if got := ansi.Strip(unknown[1]); strings.TrimSpace(got) != "main" {
 		t.Fatalf("expected only branch for unknown agent, got %q", got)
+	}
+}
+
+type recordingTmuxRunner struct {
+	responses map[string]string
+	calls     [][]string
+}
+
+func (r *recordingTmuxRunner) Run(_ context.Context, args ...string) (string, error) {
+	cp := append([]string(nil), args...)
+	r.calls = append(r.calls, cp)
+	key := strings.Join(args, " ")
+	for prefix, resp := range r.responses {
+		if strings.HasPrefix(key, prefix) {
+			return resp, nil
+		}
+	}
+	return "", nil
+}
+
+type stubTerminalFocuser struct {
+	targets []int
+	current []int
+}
+
+func (f *stubTerminalFocuser) FocusClient(_ context.Context, target termfocus.Client, current *termfocus.Client) bool {
+	f.targets = append(f.targets, target.PID)
+	if current != nil {
+		f.current = append(f.current, current.PID)
+	}
+	return true
+}
+
+func TestSidebarEnterAndClickFocusOtherTerminalUsingSelfPaneID(t *testing.T) {
+	sep := "\x1f"
+	runner := &recordingTmuxRunner{
+		responses: map[string]string{
+			"list-clients": strings.Join([]string{
+				strings.Join([]string{"/dev/pts/0", "1001", "$0", "work", "100", "attached,focused,UTF-8"}, sep),
+				strings.Join([]string{"/dev/pts/3", "2002", "$1", "other", "90", "attached,UTF-8"}, sep),
+			}, "\n"),
+			"display-message -p -t %10": "$0" + sep + "work",
+		},
+	}
+	foc := &stubTerminalFocuser{}
+
+	m := makeTestModel(32, 16, []RepoGroup{
+		{
+			Key:  "/work/other",
+			Name: "other",
+			Panes: []PaneItem{
+				{
+					PaneID:      "%7",
+					SessionName: "other",
+					WindowID:    "@5",
+					RepoName:    "other",
+					State:       state.PaneState{PaneID: "%7", Agent: state.AgentClaude, Status: state.StatusIdle},
+				},
+			},
+		},
+	})
+	m.SelfPaneID = "%10"
+	m.Tmux = &tmux.Client{
+		Runner:  runner,
+		Focuser: foc,
+		Getenv:  func(string) string { return "" },
+	}
+
+	// Pressing Enter selects the remote pane and focuses its terminal without switch-client.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(foc.targets) != 1 || foc.targets[0] != 2002 || len(foc.current) != 1 || foc.current[0] != 1001 {
+		t.Fatalf("Enter: expected target=2002 current=1001, got targets=%v current=%v", foc.targets, foc.current)
+	}
+	for _, call := range runner.calls {
+		if call[0] == "switch-client" {
+			t.Fatalf("Enter: unexpected switch-client: %v", runner.calls)
+		}
+	}
+
+	// Clicking the pane row does the same.
+	runner.calls = nil
+	foc.targets = nil
+	foc.current = nil
+	_ = m.RenderString()
+	if len(m.paneHits) == 0 {
+		t.Fatal("expected pane hit target")
+	}
+	m.Update(tea.MouseClickMsg(tea.Mouse{
+		Button: tea.MouseLeft,
+		X:      2,
+		Y:      m.paneHits[0].yStart,
+	}))
+	if len(foc.targets) != 1 || foc.targets[0] != 2002 || len(foc.current) != 1 || foc.current[0] != 1001 {
+		t.Fatalf("Click: expected target=2002 current=1001, got targets=%v current=%v", foc.targets, foc.current)
+	}
+	for _, call := range runner.calls {
+		if call[0] == "switch-client" {
+			t.Fatalf("Click: unexpected switch-client: %v", runner.calls)
+		}
 	}
 }
