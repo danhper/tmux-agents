@@ -90,6 +90,12 @@ func (s *Store) PanesDir() string { return s.panesDir }
 // ActivityDir returns the directory containing per-pane activity JSONL files.
 func (s *Store) ActivityDir() string { return s.activityDir }
 
+// EncodePaneID returns the file-name stem used for a pane ID (e.g. "%12" becomes "_12").
+func EncodePaneID(paneID string) string { return encodePaneID(paneID) }
+
+// ReadActivityFile parses an activity JSONL file, skipping malformed lines.
+func ReadActivityFile(path string) ([]ActivityEntry, error) { return readActivityFile(path) }
+
 func encodePaneID(paneID string) string {
 	return strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
