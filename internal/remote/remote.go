@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -40,7 +41,9 @@ func (p Pane) Target() string { return p.Host.Name + ":" + p.PaneID }
 // mirrorName is the telepane [[mirror]] name under which tmux-agents state is synced.
 const mirrorName = "tmux-agents"
 
-// Dir returns the telepane runtime directory.
+// Dir returns the telepane runtime directory, by telepane's own rule:
+// $TELEPANE_RUNTIME_DIR, else $XDG_RUNTIME_DIR/telepane, else the user cache
+// directory (~/Library/Caches/telepane on macOS), else a per-user temp directory.
 func Dir(getenv func(string) string) string {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -51,7 +54,29 @@ func Dir(getenv func(string) string) string {
 	if x := strings.TrimSpace(getenv("XDG_RUNTIME_DIR")); x != "" {
 		return filepath.Join(x, "telepane")
 	}
+	if c := userCacheDir(getenv); c != "" {
+		return filepath.Join(c, "telepane")
+	}
 	return filepath.Join(os.TempDir(), fmt.Sprintf("telepane-%d", os.Getuid()))
+}
+
+// userCacheDir follows os.UserCacheDir on macOS and Linux, reading the
+// environment through getenv so tests can control it.
+func userCacheDir(getenv func(string) string) string {
+	home := strings.TrimSpace(getenv("HOME"))
+	if runtime.GOOS == "darwin" {
+		if home == "" {
+			return ""
+		}
+		return filepath.Join(home, "Library", "Caches")
+	}
+	if c := strings.TrimSpace(getenv("XDG_CACHE_HOME")); c != "" && filepath.IsAbs(c) {
+		return c
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".cache")
 }
 
 type hostFile struct {

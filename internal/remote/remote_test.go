@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,16 @@ func TestDir(t *testing.T) {
 	}
 	if got := Dir(env(map[string]string{"XDG_RUNTIME_DIR": "/run/u"})); got != "/run/u/telepane" {
 		t.Fatalf("xdg: %q", got)
+	}
+	// Without a runtime directory telepane uses the user cache directory, so
+	// that TMPDIR, which differs between a service and an ssh login on macOS,
+	// has no say.
+	wantCache := "/home/u/.cache/telepane"
+	if runtime.GOOS == "darwin" {
+		wantCache = "/home/u/Library/Caches/telepane"
+	}
+	if got := Dir(env(map[string]string{"HOME": "/home/u", "TMPDIR": "/elsewhere"})); got != wantCache {
+		t.Fatalf("cache dir: %q, want %q", got, wantCache)
 	}
 	if got := Dir(env(nil)); filepath.Dir(got) != filepath.Clean(os.TempDir()) || filepath.Base(got) == "telepane" {
 		t.Fatalf("fallback: %q", got)
