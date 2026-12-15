@@ -18,6 +18,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/hook"
 	"github.com/danhper/tmux-agents/internal/notify"
+	"github.com/danhper/tmux-agents/internal/remote"
 	"github.com/danhper/tmux-agents/internal/setup"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/tmux"
@@ -228,7 +229,7 @@ func newSetupCmd(streams IO) *cobra.Command {
 	var binaryFlag string
 
 	cmd := &cobra.Command{
-		Use:   "setup [claude|codex|cursor|agy|opencode|codex-daemon]",
+		Use:   "setup [claude|codex|cursor|agy|opencode|codex-daemon|telepane]",
 		Short: "Print or install hook configuration for supported agents",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
@@ -253,6 +254,23 @@ func newSetupCmd(streams IO) *cobra.Command {
 				fmt.Fprintf(streams.Out, "Enabled Codex daemon pane mapping in %s. Restart Codex clients to apply it.\n", path)
 				return nil
 			}
+			if target == "telepane" {
+				if !installFlag {
+					fmt.Fprintln(streams.Out, strings.TrimRight(setup.TelepaneMirrorBlock(opts), "\n"))
+					return nil
+				}
+				path, changed, err := setup.InstallTelepane(opts)
+				if err != nil {
+					return err
+				}
+				if changed {
+					fmt.Fprintf(streams.Out, "Added the %s mirror to %s\n", setup.TelepaneMirrorName, path)
+				} else {
+					fmt.Fprintf(streams.Out, "%s already declares a %s mirror; nothing changed\n", path, setup.TelepaneMirrorName)
+				}
+				fmt.Fprintln(streams.Out, "Next: run `telepane service restart` so telepane picks up the change, on every machine you want to see here.")
+				return nil
+			}
 			if installFlag {
 				path, err := setup.Install(target, opts)
 				if err != nil {
@@ -269,7 +287,7 @@ func newSetupCmd(streams IO) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&installFlag, "install", false, "Merge hooks directly into the agent's config file (creates .bak backup)")
+	cmd.Flags().BoolVar(&installFlag, "install", false, "Merge hooks directly into the agent's config file (creates .bak backup); for telepane, add the mirror to its config")
 	cmd.Flags().StringVar(&binaryFlag, "binary", "", "Binary path/command to write into hook entries (default: tmux-agents)")
 	return cmd
 }
@@ -379,11 +397,19 @@ func newJumpCmd(streams IO) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if remotePanes, _, err := remote.Load(remote.Dir(streams.Getenv)); err == nil && len(remotePanes) > 0 {
+				items = append(items, tui.LoadRemoteJumpItems(remotePanes)...)
+				tui.SortJumpItems(items)
+			}
 			opts := tc.GlobalOptions(ctx)
 			model := tui.NewJumpModel(items, opts)
 			prog := tea.NewProgram(model)
 			if _, err := prog.Run(); err != nil {
 				return err
+			}
+			if model.Chosen != nil && model.Chosen.Host != "" {
+				bin := strings.TrimSpace(opts[tmux.OptSidebarTelepaneBin])
+				return remote.Open(ctx, bin, model.Chosen.Target())
 			}
 			if model.Chosen != nil {
 				sourcePane := strings.TrimSpace(paneFlag)

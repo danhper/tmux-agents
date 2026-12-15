@@ -97,6 +97,9 @@ func (m *Model) renderRepoHeader(width int) (string, int, int) {
 }
 
 func (m *Model) renderUpdateBanner(width int) string {
+	if m.notice != "" {
+		return m.renderNotice(width)
+	}
 	ver := strings.TrimSpace(m.UpdateAvailable)
 	if ver == "" {
 		return strings.Repeat(" ", width)
@@ -237,6 +240,9 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 	if selected {
 		bg = bg.Background(m.Theme.SelectionBg)
 	}
+	if p.HostOffline {
+		bg = bg.Faint(true) // last known state of an unreachable machine
+	}
 
 	prefix := bg.Render("  ")
 	if p.Active {
@@ -318,10 +324,15 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 	if p.State.Agent != state.AgentUnknown && p.SessionTitle != "" {
 		agentText = p.State.Agent.Label()
 	}
+	labelCol := m.Theme.TextInactive
+	if p.IsRemote() {
+		agentText = remoteRightLabel(p, agentText, bodyW, branchText)
+		labelCol = m.Theme.TextMuted
+	}
 	if branchText != "" || portsText != "" || agentText != "" {
 		lines = append(lines, renderMetaLine(
 			bg, indent, bodyW, branchText, portsText, agentText,
-			m.Theme.Branch, m.Theme.Port, m.Theme.TextInactive,
+			m.Theme.Branch, m.Theme.Port, labelCol,
 		))
 	}
 

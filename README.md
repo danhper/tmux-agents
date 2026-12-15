@@ -93,6 +93,27 @@ CLAUDE_CONFIG_DIR=~/.claude.personal tmux-agents setup claude --install
 
 Run `tmux-agents setup` with no arguments to print the full JSON manifest, or `tmux-agents setup <agent>` to inspect the snippet without writing files.
 
+## Remote sessions
+
+The sidebar can also list agent sessions running on your **other machines**, marked with a muted host label (`duvel`, or `duvel (offline)` and dimmed when the host is unreachable). Remote sessions join the local group of the same repository name, and local rows come first. Press Enter (or click) on one to open it in a local tmux window; the window of an opened session marks its row as active. The Activity tab works for remote rows, the Git tab only shows a "remote session on <host>" note, and the `/` jump popup lists them too.
+
+The cross-machine plumbing is [`telepane`](https://github.com/danhper/telepane): tmux-agents only reads the files it maintains and runs `telepane open <host>:<pane>`. On **every machine** (including the one running the sidebar), run telepane and tell it to share tmux-agents state with its peers:
+
+```bash
+tmux-agents setup telepane            # print the [[mirror]] block for this machine
+tmux-agents setup telepane --install  # add it to the telepane config (keeps a .bak)
+telepane service restart
+```
+
+Hooks record each pane's repository and branch so remote rows can be grouped without running git remotely. With no telepane runtime directory there is nothing to load and the sidebar looks exactly as before.
+
+```tmux
+# Binary used to open remote sessions (default: telepane from PATH)
+set -g @sidebar_telepane_bin '/path/to/telepane'
+```
+
+If the binary is missing or the command fails, the error is shown briefly in the sidebar footer.
+
 ## Plan Usage & Bottom Panel Configuration
 
 The bottom panel displays `Activity`, `Git`, and `Usage` tabs by default. Both which bottom tabs appear and which harnesses/accounts are tracked in `Usage` are configurable.

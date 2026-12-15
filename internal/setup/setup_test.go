@@ -208,3 +208,111 @@ func TestInstallReplacesStaleBinaryAndDeduplicates(t *testing.T) {
 		}
 	}
 }
+
+func telepaneOpts(t *testing.T) (Options, string) {
+	t.Helper()
+	home := t.TempDir()
+	env := map[string]string{
+		"XDG_RUNTIME_DIR": "/run/user/1000",
+		"XDG_CONFIG_HOME": filepath.Join(home, "cfg"),
+	}
+	return Options{HomeDir: home, Getenv: func(k string) string { return env[k] }}, filepath.Join(home, "cfg", "telepane", "config.toml")
+}
+
+func TestTelepaneMirrorBlock(t *testing.T) {
+	opts, _ := telepaneOpts(t)
+	want := "[[mirror]]\nname = \"tmux-agents\"\npath = \"/run/user/1000/tmux-agents\"\ninclude = [\"*/panes/*.json\", \"*/activity/*.jsonl\"]\n"
+	if got := TelepaneMirrorBlock(opts); got != want {
+		t.Fatalf("block:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestTelepaneConfigPathPrecedence(t *testing.T) {
+	opts := Options{HomeDir: "/h", Getenv: func(k string) string {
+		return map[string]string{"TELEPANE_CONFIG": "/x/t.toml", "XDG_CONFIG_HOME": "/xdg"}[k]
+	}}
+	if got := TelepaneConfigPath(opts); got != "/x/t.toml" {
+		t.Fatalf("override: %s", got)
+	}
+	opts.Getenv = func(k string) string { return map[string]string{"XDG_CONFIG_HOME": "/xdg"}[k] }
+	if got := TelepaneConfigPath(opts); got != "/xdg/telepane/config.toml" {
+		t.Fatalf("xdg: %s", got)
+	}
+	opts.Getenv = func(string) string { return "" }
+	if got := TelepaneConfigPath(opts); got != "/h/.config/telepane/config.toml" {
+		t.Fatalf("home: %s", got)
+	}
+}
+
+func TestInstallTelepaneCreatesAndIsIdempotent(t *testing.T) {
+	opts, cfg := telepaneOpts(t)
+	path, changed, err := InstallTelepane(opts)
+	if err != nil || !changed || path != cfg {
+		t.Fatalf("first install: %q %v %v", path, changed, err)
+	}
+	data, _ := os.ReadFile(cfg)
+	if string(data) != TelepaneMirrorBlock(opts) {
+		t.Fatalf("created file:\n%s", data)
+	}
+	if _, err := os.Stat(cfg + ".bak"); err == nil {
+		t.Fatal("no .bak expected for a new file")
+	}
+	_, changed, err = InstallTelepane(opts)
+	if err != nil || changed {
+		t.Fatalf("second install: %v %v", changed, err)
+	}
+	if again, _ := os.ReadFile(cfg); string(again) != string(data) {
+		t.Fatalf("file changed on second install:\n%s", again)
+	}
+}
+
+func TestInstallTelepanePreservesExistingContent(t *testing.T) {
+	opts, cfg := telepaneOpts(t)
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seed := "# my telepane\nlisten = \"0.0.0.0:29808\"\n\n[[mirror]]\nname = \"notes\"\npath = \"/home/u/notes\"\ninclude = [\"*.md\"]"
+	if err := os.WriteFile(cfg, []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := InstallTelepane(opts); err != nil || !changed {
+		t.Fatalf("install: %v %v", changed, err)
+	}
+	got, _ := os.ReadFile(cfg)
+	if !strings.HasPrefix(string(got), seed+"\n\n[[mirror]]\nname = \"tmux-agents\"") {
+		t.Fatalf("existing content not preserved:\n%s", got)
+	}
+	bak, err := os.ReadFile(cfg + ".bak")
+	if err != nil || string(bak) != seed {
+		t.Fatalf("bad backup: %v %q", err, bak)
+	}
+}
+
+func TestInstallTelepaneLeavesExistingTmuxAgentsMirror(t *testing.T) {
+	opts, cfg := telepaneOpts(t)
+	_ = os.MkdirAll(filepath.Dir(cfg), 0o755)
+	seed := "[[mirror]]\nname = \"tmux-agents\"\npath = \"/custom\"\ninclude = [\"*\"]\n"
+	_ = os.WriteFile(cfg, []byte(seed), 0o644)
+	_, changed, err := InstallTelepane(opts)
+	if err != nil || changed {
+		t.Fatalf("got %v %v", changed, err)
+	}
+	if got, _ := os.ReadFile(cfg); string(got) != seed {
+		t.Fatalf("modified: %s", got)
+	}
+	if _, err := os.Stat(cfg + ".bak"); err == nil {
+		t.Fatal("unexpected backup")
+	}
+}
+
+func TestInstallTelepaneRejectsInvalidConfig(t *testing.T) {
+	opts, cfg := telepaneOpts(t)
+	_ = os.MkdirAll(filepath.Dir(cfg), 0o755)
+	_ = os.WriteFile(cfg, []byte("= broken ["), 0o644)
+	if _, _, err := InstallTelepane(opts); err == nil {
+		t.Fatal("expected a parse error")
+	}
+	if got, _ := os.ReadFile(cfg); string(got) != "= broken [" {
+		t.Fatalf("invalid file modified: %s", got)
+	}
+}

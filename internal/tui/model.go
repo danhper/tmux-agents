@@ -17,6 +17,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/proc"
+	"github.com/danhper/tmux-agents/internal/remote"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/theme"
 	"github.com/danhper/tmux-agents/internal/tmux"
@@ -129,6 +130,8 @@ const (
 
 // PaneItem is the merged per-pane view rendered in the sidebar.
 type PaneItem struct {
+	Host         string // empty for local panes
+	HostOffline  bool
 	PaneID       string
 	SessionName  string
 	WindowID     string
@@ -179,6 +182,7 @@ type (
 		activeWindowID string
 		activePaneCwd  string
 		sidebarFocused bool
+		activeRemote   string // "host:pane" shown by the sidebar window (telepane)
 	}
 	gitResultMsg struct {
 		dir     string
@@ -221,6 +225,11 @@ type Model struct {
 	Now             func() time.Time
 	Location        *time.Location
 
+	// RemoteDir is telepane's runtime directory ("" disables remote sessions).
+	RemoteDir string
+	// OpenRemote opens a remote pane through telepane (default: remote.Open).
+	OpenRemote OpenRemoteFunc
+
 	Width        int
 	Height       int
 	BottomHeight int
@@ -254,6 +263,12 @@ type Model struct {
 	activeWindowID   string
 	activePaneCwd    string
 	hasRefreshed     bool
+
+	remoteWatcher *remote.Watcher
+	remotePanes   []remote.Pane
+	activeRemote  string
+	notice        string
+	noticeSeq     int
 
 	watcher     *state.Watcher
 	sigCh       chan os.Signal
@@ -313,6 +328,7 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 		gitByDir:      map[string]gitinfo.Status{},
 		sessionTitles: map[string]string{},
 		codexThreads:  map[string]codexdaemon.Thread{},
+		RemoteDir:     remote.Dir(os.Getenv),
 	}
 	if store != nil {
 		if w, err := state.Watch(store); err == nil {
@@ -338,6 +354,10 @@ func (m *Model) Close() {
 	if m.watcher != nil {
 		_ = m.watcher.Close()
 		m.watcher = nil
+	}
+	if m.remoteWatcher != nil {
+		_ = m.remoteWatcher.Close()
+		m.remoteWatcher = nil
 	}
 	if m.sigCh != nil {
 		signal.Stop(m.sigCh)
@@ -370,6 +390,9 @@ func (m *Model) Init() tea.Cmd {
 	}
 	if m.watcher != nil {
 		cmds = append(cmds, waitForFS(m.watcher.Events()))
+	}
+	if cmd := m.ensureRemote(); cmd != nil {
+		cmds = append(cmds, cmd)
 	}
 	if m.Usage != nil && m.hasBottomTab(TabUsage) {
 		cmds = append(cmds,
@@ -428,6 +451,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickSlowSweepMsg:
 		return m, tea.Batch(
 			m.cmdRefresh(true),
+			m.ensureRemote(),
 			tea.Tick(10*time.Second, func(time.Time) tea.Msg { return tickSlowSweepMsg{} }),
 		)
 
@@ -438,6 +462,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, waitForFS(m.watcher.Events()))
 		}
 		return m, tea.Batch(cmds...)
+
+	case remoteChangedMsg:
+		cmds := []tea.Cmd{m.cmdLoadRemote()}
+		if m.remoteWatcher != nil {
+			cmds = append(cmds, waitForRemote(m.remoteWatcher.Events()))
+		}
+		return m, tea.Batch(cmds...)
+
+	case remoteLoadedMsg:
+		m.remotePanes = msg.panes
+		return m, m.cmdRefresh(false)
+
+	case remoteOpenMsg:
+		return m, m.handleRemoteOpened(msg)
+
+	case clearNoticeMsg:
+		if msg.seq == m.noticeSeq {
+			m.notice = ""
+		}
+		return m, nil
 
 	case sigUSR1Msg:
 		var cmds []tea.Cmd
@@ -459,6 +503,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.portsByPID = msg.portsByPID
 		}
 		m.sidebarFocused = msg.sidebarFocused
+		m.activeRemote = msg.activeRemote
 		if msg.activeWindowID != "" {
 			m.activeWindowID = msg.activeWindowID
 		}
@@ -475,6 +520,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.selectPaneByID(msg.activePaneID) {
 				if msg.activePaneID != prevPaneID {
+					m.BottomScroll = 0
+				}
+			} else if m.selectRemoteByTarget(msg.activeRemote) {
+				if m.selectedPaneID() != prevPaneID {
 					m.BottomScroll = 0
 				}
 			} else if msg.activeWindowID != "" && m.selectPaneInWindow(msg.activeWindowID, prevPaneID) {
@@ -775,6 +824,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "enter":
 		if m.Focus == FocusPanes {
+			if p, ok := m.selectedPane(); ok && p.IsRemote() {
+				return m, m.openRemote(p)
+			}
 			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
 				m.lastActivePaneID = p.PaneID
 				m.sidebarFocused = false
@@ -860,7 +912,9 @@ func (m *Model) handleMouseClick(ev tea.Mouse) (tea.Model, tea.Cmd) {
 			m.Focus = FocusPanes
 			m.BottomScroll = 0
 			var cmds []tea.Cmd
-			if p, ok := m.selectedPane(); ok && m.Tmux != nil {
+			if p, ok := m.selectedPane(); ok && p.IsRemote() {
+				cmds = append(cmds, m.openRemote(p))
+			} else if ok && m.Tmux != nil {
 				m.lastActivePaneID = p.PaneID
 				m.sidebarFocused = false
 				_ = m.Tmux.FocusPaneWithOptions(context.Background(), tmux.FocusOptions{
@@ -961,7 +1015,7 @@ func (m *Model) View() tea.View {
 }
 
 func (m *Model) updateBannerHeight() int {
-	if m.UpdateAvailable != "" && m.Height >= 5 {
+	if (m.UpdateAvailable != "" || m.notice != "") && m.Height >= 5 {
 		return 1
 	}
 	return 0
@@ -1063,7 +1117,7 @@ func (m *Model) selectedPane() (PaneItem, bool) {
 
 func (m *Model) selectedPaneID() string {
 	if p, ok := m.selectedPane(); ok {
-		return p.PaneID
+		return p.Key()
 	}
 	return ""
 }
@@ -1080,7 +1134,21 @@ func (m *Model) selectPaneByID(paneID string) bool {
 		return false
 	}
 	for i, p := range m.flatFilteredPanes() {
-		if p.PaneID == paneID {
+		if !p.IsRemote() && p.PaneID == paneID {
+			m.SelectedIdx = i
+			return true
+		}
+	}
+	return false
+}
+
+// selectRemoteByTarget selects the remote row shown by the current window ("host:pane").
+func (m *Model) selectRemoteByTarget(target string) bool {
+	if target == "" {
+		return false
+	}
+	for i, p := range m.flatFilteredPanes() {
+		if p.IsRemote() && p.Key() == target {
 			m.SelectedIdx = i
 			return true
 		}
@@ -1098,7 +1166,7 @@ func (m *Model) selectPaneInWindow(windowID, preferredPaneID string) bool {
 		if p.WindowID != windowID {
 			continue
 		}
-		if preferredPaneID != "" && p.PaneID == preferredPaneID {
+		if preferredPaneID != "" && p.Key() == preferredPaneID {
 			m.SelectedIdx = i
 			return true
 		}
@@ -1124,7 +1192,7 @@ func (m *Model) restoreSelection(prevPaneID string) {
 	}
 	if prevPaneID != "" {
 		for i, p := range panes {
-			if p.PaneID == prevPaneID {
+			if p.Key() == prevPaneID {
 				m.SelectedIdx = i
 				return
 			}
@@ -1147,6 +1215,9 @@ func (m *Model) noAgentTabKey() string {
 
 func (m *Model) bottomGitDir() (string, bool) {
 	if p, ok := m.selectedPane(); ok {
+		if p.IsRemote() {
+			return "", false // git state of another machine is not available locally
+		}
 		return p.Cwd, true
 	}
 	if m.activePaneCwd != "" || m.activePaneID != "" || m.activeWindowID != "" {
@@ -1219,7 +1290,7 @@ func (m *Model) defaultBottomTab(hasAgent bool) BottomTab {
 
 func (m *Model) ActiveTab() BottomTab {
 	if p, ok := m.selectedPane(); ok {
-		if tab, exists := m.tabByPane[p.PaneID]; exists && m.hasBottomTab(tab) {
+		if tab, exists := m.tabByPane[p.Key()]; exists && m.hasBottomTab(tab) {
 			return tab
 		}
 		return m.defaultBottomTab(p.State.Agent != state.AgentUnknown)
@@ -1238,7 +1309,7 @@ func (m *Model) setActiveTab(tab BottomTab) {
 		m.tabByPane = map[string]BottomTab{}
 	}
 	if p, ok := m.selectedPane(); ok {
-		m.tabByPane[p.PaneID] = tab
+		m.tabByPane[p.Key()] = tab
 		m.BottomScroll = 0
 		return
 	}
@@ -1391,6 +1462,7 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 	prevPorts := m.portsByPID
 	lastActiveID := m.lastActivePaneID
 	selfPaneID := m.SelfPaneID
+	remotePanes := m.remotePanes
 
 	return func() tea.Msg {
 		if tc == nil || store == nil {
@@ -1492,6 +1564,18 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 					if activePaneCwd == "" {
 						activePaneCwd = lp.CurrentPath
 					}
+				}
+			}
+		}
+
+		// A window showing a remote pane through telepane carries @telepane_target.
+		activeRemote := ""
+		if selfPane != nil {
+			activeRemote = selfPane.TelepaneTarget
+		} else {
+			for _, lp := range livePanes {
+				if lp.TelepaneTarget != "" && isFocused(lp) {
+					activeRemote = lp.TelepaneTarget
 				}
 			}
 		}
@@ -1670,7 +1754,15 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 		slices.SortFunc(groups, func(a, b RepoGroup) int {
 			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		})
+		if len(remotePanes) > 0 {
+			items := make([]PaneItem, 0, len(remotePanes))
+			for _, rp := range remotePanes {
+				items = append(items, remoteItem(rp, activeRemote != "" && rp.Target() == activeRemote))
+			}
+			groups = mergeRemote(groups, items)
+		}
 		return refreshResultMsg{
+			activeRemote:   activeRemote,
 			groups:         groups,
 			procSnap:       snap,
 			portsByPID:     portsByPID,

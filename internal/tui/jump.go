@@ -16,6 +16,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/proc"
+	"github.com/danhper/tmux-agents/internal/remote"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/theme"
 	"github.com/danhper/tmux-agents/internal/tmux"
@@ -23,6 +24,8 @@ import (
 
 // JumpItem represents a single tmux pane candidate in the go-to-anything picker.
 type JumpItem struct {
+	Host        string // empty for local panes
+	HostOffline bool
 	PaneID      string
 	SessionName string
 	WindowID    string
@@ -219,6 +222,49 @@ func LoadJumpItems(ctx context.Context, tc *tmux.Client, store *state.Store, sc 
 	return items, nil
 }
 
+// LoadRemoteJumpItems converts telepane-mirrored sessions of other machines into picker items.
+func LoadRemoteJumpItems(panes []remote.Pane) []JumpItem {
+	items := make([]JumpItem, 0, len(panes))
+	for _, rp := range panes {
+		it := remoteItem(rp, false)
+		title := it.State.Agent.Label()
+		items = append(items, JumpItem{
+			Host:           it.Host,
+			HostOffline:    it.HostOffline,
+			PaneID:         it.PaneID,
+			SessionName:    it.SessionName,
+			WindowName:     it.WindowName,
+			Cwd:            it.Cwd,
+			RepoName:       it.RepoName,
+			Branch:         it.Branch,
+			IsAgent:        true,
+			Agent:          it.State.Agent,
+			Status:         statusOrIdle(it.State.Status),
+			Attention:      it.State.Attention,
+			Title:          title,
+			Prompt:         it.State.Prompt,
+			PromptSource:   it.State.PromptSource,
+			LatestResponse: it.State.LatestResponse,
+		})
+	}
+	return items
+}
+
+func statusOrIdle(s state.PaneStatus) state.PaneStatus {
+	if s == state.StatusUnknown {
+		return state.StatusIdle
+	}
+	return s
+}
+
+// Target returns "host:pane" for remote items, "" for local ones.
+func (it JumpItem) Target() string {
+	if it.Host == "" {
+		return ""
+	}
+	return it.Host + ":" + it.PaneID
+}
+
 func nonAgentTitle(lp tmux.LivePane) string {
 	title := strings.TrimSpace(lp.Title)
 	win := strings.TrimSpace(lp.WindowName)
@@ -332,6 +378,7 @@ func bestFieldScore(it JumpItem, token string) int {
 		{it.WindowName, 20},
 		{it.Command, 20},
 		{it.SessionName, 15},
+		{it.Host, 20},
 		{it.Prompt, 10},
 	}
 	best := -1
@@ -724,6 +771,13 @@ func (m *JumpModel) renderJumpRow(it JumpItem, width int, selected bool) string 
 		metaParts = append(metaParts, it.Agent.Label())
 	} else if it.SessionName != "" {
 		metaParts = append(metaParts, it.SessionName)
+	}
+	if it.Host != "" {
+		label := it.Host
+		if it.HostOffline {
+			label += " (offline)"
+		}
+		metaParts = append(metaParts, label)
 	}
 	metaRaw := strings.Join(metaParts, " · ")
 

@@ -18,6 +18,11 @@ const (
 	OptSidebarKey             = "@sidebar_key"
 	OptSidebarKeyAll          = "@sidebar_key_all"
 
+	// OptSidebarTelepaneBin names the telepane binary used to open remote sessions.
+	OptSidebarTelepaneBin = "@sidebar_telepane_bin"
+	// OptTelepaneTarget is the window option telepane sets to "host:pane" on windows showing a remote pane.
+	OptTelepaneTarget = "@telepane_target"
+
 	OptSidebarFilter     = "@sidebar_filter"
 	OptSidebarCursor     = "@sidebar_cursor"
 	OptSidebarRepoFilter = "@sidebar_repo_filter"
@@ -44,6 +49,8 @@ type LivePane struct {
 	Dead            bool
 	Role            string
 	SidebarPID      int
+	// TelepaneTarget is the window's @telepane_target ("host:pane") when it shows a remote pane.
+	TelepaneTarget string
 }
 
 // IsSidebar reports whether this pane is a sidebar instance.

@@ -284,6 +284,9 @@ func (m *Model) renderActivityBody(width int) []string {
 }
 
 func (m *Model) renderGitBody(width int) []string {
+	if p, ok := m.selectedPane(); ok && p.IsRemote() {
+		return m.renderRemoteGitBody(p, width)
+	}
 	if _, ok := m.bottomGitDir(); !ok {
 		return []string{centerMuted("No pane selected", width, m.Theme.TextInactive)}
 	}
