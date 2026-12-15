@@ -20,6 +20,8 @@ func (Claude) Registrations() []HookRegistration {
 		{Trigger: "SubagentStart", Kind: EventSubagentStart},
 		{Trigger: "SubagentStop", Kind: EventSubagentStop},
 		{Trigger: "PostToolUse", Kind: EventActivityLog},
+		{Trigger: "PostToolUseFailure", Kind: EventToolFailure},
+		{Trigger: "ElicitationResult", Kind: EventElicitationResult},
 		{Trigger: "TaskCreated", Kind: EventTaskCreated},
 		{Trigger: "TaskCompleted", Kind: EventTaskCompleted},
 		{Trigger: "TeammateIdle", Kind: EventTeammateIdle},
@@ -136,6 +138,31 @@ func (Claude) Parse(eventName string, input map[string]any) *AgentEvent {
 			ToolInput:    jsonMapField(input, "tool_input"),
 			ToolResponse: jsonAnyField(input, "tool_response"),
 		}
+	case EventToolFailure:
+		toolName := jsonStr(input, "tool_name")
+		errMsg := firstNonEmpty(
+			jsonStr(input, "error"),
+			jsonStr(input, "error_message"),
+			jsonStr(input, "error_details"),
+		)
+		var resp any
+		if errMsg != "" {
+			resp = map[string]any{"error": errMsg}
+		}
+		return &AgentEvent{
+			Kind:         EventToolFailure,
+			Agent:        state.AgentClaude,
+			Cwd:          base.Cwd,
+			SessionID:    base.SessionID,
+			ToolName:     toolName,
+			ToolInput:    jsonMapField(input, "tool_input"),
+			ToolResponse: resp,
+			Error:        errMsg,
+			IsInterrupt:  jsonBool(input, "is_interrupt"),
+		}
+	case EventElicitationResult:
+		base.Kind = EventElicitationResult
+		return &base
 	case EventTaskCreated:
 		return &AgentEvent{
 			Kind:        EventTaskCreated,

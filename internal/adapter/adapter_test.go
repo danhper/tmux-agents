@@ -143,3 +143,38 @@ func TestCursorReplayAndOpenCodeNormalization(t *testing.T) {
 		t.Fatalf("unexpected opencode event: %+v", oc)
 	}
 }
+
+func TestClaudeToolFailureAndElicitationResult(t *testing.T) {
+	c := Claude{}
+
+	ev := c.Parse("tool-failure", map[string]any{
+		"cwd":          "/repo",
+		"session_id":   "s-1",
+		"tool_name":    "Bash",
+		"tool_input":   map[string]any{"command": "go test ./..."},
+		"error":        "exit status 1",
+		"is_interrupt": false,
+	})
+	if ev == nil || ev.Kind != EventToolFailure || ev.ToolName != "Bash" || ev.Error != "exit status 1" || ev.IsInterrupt {
+		t.Fatalf("unexpected tool-failure event: %+v", ev)
+	}
+
+	ev = c.Parse("tool-failure", map[string]any{
+		"cwd":          "/repo",
+		"session_id":   "s-1",
+		"tool_name":    "Bash",
+		"error":        "interrupted",
+		"is_interrupt": true,
+	})
+	if ev == nil || ev.Kind != EventToolFailure || !ev.IsInterrupt {
+		t.Fatalf("expected interrupt tool-failure event, got %+v", ev)
+	}
+
+	ev = c.Parse("elicitation-result", map[string]any{
+		"cwd":        "/repo",
+		"session_id": "s-1",
+	})
+	if ev == nil || ev.Kind != EventElicitationResult {
+		t.Fatalf("unexpected elicitation-result event: %+v", ev)
+	}
+}
