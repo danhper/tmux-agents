@@ -237,10 +237,12 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			})
 			return
 		}
-		// Handle spawned subagents (e.g. agy invoke_subagent), plan mode switches, and background shells.
+		// Handle spawned subagents (e.g. agy invoke_subagent), plan mode switches,
+		// background shells, and clearing a resolved approval/input wait state.
 		spawnedSubagent := ev.AgentID != "" && ev.AgentType != ""
-		if spawnedSubagent || ev.ToolName == "EnterPlanMode" || ev.ToolName == "ExitPlanMode" || lbl.BgCmd != "" {
+		if needsWaitingClear(ps) || spawnedSubagent || ev.ToolName == "EnterPlanMode" || ev.ToolName == "ExitPlanMode" || lbl.BgCmd != "" {
 			_, _ = env.Store.UpdatePane(paneID, func(p *state.PaneState) {
+				resumeFromWaiting(p, now)
 				if spawnedSubagent {
 					upsertSubagent(p, ev.AgentID, ev.AgentType, now, true)
 				}
@@ -258,6 +260,47 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 						p.Status = state.StatusBackground
 					}
 				}
+			})
+		}
+		return
+
+	case adapter.EventToolFailure:
+		ps, _ := env.Store.ReadPane(paneID)
+		cwd := ""
+		if ps != nil {
+			cwd = ps.Cwd
+		}
+		if ev.ToolName != "" {
+			lbl := cmdlabel.Extract(ev.ToolName, ev.ToolInput, ev.ToolResponse, cwd)
+			_ = env.Store.AppendActivity(paneID, state.ActivityEntry{
+				Timestamp:    now,
+				Tool:         ev.ToolName,
+				Label:        lbl.Label,
+				Summary:      lbl.Summary,
+				Tags:         lbl.Tags,
+				FromSubagent: ev.FromSubagent,
+			})
+		}
+		if ev.IsInterrupt {
+			_, _ = env.Store.UpdatePane(paneID, func(p *state.PaneState) {
+				p.ParentRunning = false
+				p.Attention = false
+				p.WaitReason = ""
+				if len(p.Subagents) > 0 {
+					p.Status = state.StatusRunning
+					if p.StartedAt == 0 {
+						p.StartedAt = now
+					}
+					return
+				}
+				p.Status = state.StatusIdle
+				p.StartedAt = 0
+			})
+			return
+		}
+		if needsWaitingClear(ps) {
+			_, _ = env.Store.UpdatePane(paneID, func(p *state.PaneState) {
+				resumeFromWaiting(p, now)
 			})
 		}
 		return
@@ -296,6 +339,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			p.Attention = false
 			p.WaitReason = ""
 			if ev.Source == "startup" || ev.Source == "clear" {
+				p.Status = state.StatusIdle
 				p.ParentRunning = false
 				p.Subagents = nil
 				p.Prompt = ""
@@ -403,8 +447,10 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 
 		case adapter.EventCwdChanged:
 			// updateMeta already updated Cwd and Worktree.
+			resumeFromWaiting(p, now)
 
 		case adapter.EventSubagentStart:
+			resumeFromWaiting(p, now)
 			if ev.AgentType != "" || ev.AgentID != "" {
 				upsertSubagent(p, ev.AgentID, ev.AgentType, now, true)
 			}
@@ -433,7 +479,11 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 				}
 			}
 
+		case adapter.EventTaskCreated:
+			resumeFromWaiting(p, now)
+
 		case adapter.EventTaskCompleted:
+			resumeFromWaiting(p, now)
 			fp := ev.TaskID + ":" + ev.TaskSubject
 			if notify.ShouldNotify(notifyCfg, p, "task_completed", fp, now) {
 				notifyTitle = notificationTitle(p, "Task completed")
@@ -444,12 +494,16 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 				}
 			}
 
+		case adapter.EventElicitationResult:
+			resumeFromWaiting(p, now)
+
 		case adapter.EventTeammateIdle:
 			if p.Status == state.StatusRunning {
 				p.Status = state.StatusIdle
 			}
 
 		case adapter.EventWorktreeRemove:
+			resumeFromWaiting(p, now)
 			if len(p.Subagents) > 0 {
 				p.PendingWorktreeRemove = true
 			} else {
@@ -460,6 +514,31 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 
 	if err == nil && updated != nil && notifyTitle != "" && env.Notifier != nil {
 		_ = env.Notifier.Send(ctx, notifyTitle, notifyBody)
+	}
+}
+
+func needsWaitingClear(p *state.PaneState) bool {
+	if p == nil {
+		return false
+	}
+	return p.Status == state.StatusWaiting || (p.Status == state.StatusRunning && (p.Attention || p.WaitReason != ""))
+}
+
+// resumeFromWaiting clears a pending approval/input wait state when subsequent
+// in-turn agent activity proves the prompt was resolved and execution resumed.
+func resumeFromWaiting(p *state.PaneState, now int64) {
+	if p.Status == state.StatusWaiting {
+		p.Status = state.StatusRunning
+		p.Attention = false
+		p.WaitReason = ""
+		if p.StartedAt == 0 {
+			p.StartedAt = now
+		}
+		return
+	}
+	if p.Status == state.StatusRunning && (p.Attention || p.WaitReason != "") {
+		p.Attention = false
+		p.WaitReason = ""
 	}
 }
 

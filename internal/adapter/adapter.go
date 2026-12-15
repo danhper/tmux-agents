@@ -11,21 +11,23 @@ import (
 type EventKind string
 
 const (
-	EventSessionStart     EventKind = "session-start"
-	EventSessionEnd       EventKind = "session-end"
-	EventUserPromptSubmit EventKind = "user-prompt-submit"
-	EventNotification     EventKind = "notification"
-	EventStop             EventKind = "stop"
-	EventStopFailure      EventKind = "stop-failure"
-	EventPermissionDenied EventKind = "permission-denied"
-	EventCwdChanged       EventKind = "cwd-changed"
-	EventSubagentStart    EventKind = "subagent-start"
-	EventSubagentStop     EventKind = "subagent-stop"
-	EventActivityLog      EventKind = "activity-log"
-	EventTaskCreated      EventKind = "task-created"
-	EventTaskCompleted    EventKind = "task-completed"
-	EventTeammateIdle     EventKind = "teammate-idle"
-	EventWorktreeRemove   EventKind = "worktree-remove"
+	EventSessionStart      EventKind = "session-start"
+	EventSessionEnd        EventKind = "session-end"
+	EventUserPromptSubmit  EventKind = "user-prompt-submit"
+	EventNotification      EventKind = "notification"
+	EventStop              EventKind = "stop"
+	EventStopFailure       EventKind = "stop-failure"
+	EventPermissionDenied  EventKind = "permission-denied"
+	EventCwdChanged        EventKind = "cwd-changed"
+	EventSubagentStart     EventKind = "subagent-start"
+	EventSubagentStop      EventKind = "subagent-stop"
+	EventActivityLog       EventKind = "activity-log"
+	EventToolFailure       EventKind = "tool-failure"
+	EventElicitationResult EventKind = "elicitation-result"
+	EventTaskCreated       EventKind = "task-created"
+	EventTaskCompleted     EventKind = "task-completed"
+	EventTeammateIdle      EventKind = "teammate-idle"
+	EventWorktreeRemove    EventKind = "worktree-remove"
 )
 
 // HookRegistration binds an upstream agent hook trigger name to an internal EventKind.
@@ -61,10 +63,11 @@ type AgentEvent struct {
 	TaskSubject  string
 	FromSubagent bool
 
-	// ActivityLog fields
+	// ActivityLog / ToolFailure fields
 	ToolName     string
 	ToolInput    map[string]any
 	ToolResponse any
+	IsInterrupt  bool
 }
 
 // Adapter parses an upstream agent's hook payload into an AgentEvent.
@@ -133,6 +136,18 @@ func jsonStrSlice(m map[string]any, key string) []string {
 		}
 	}
 	return out
+}
+
+func jsonBool(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return false
+	}
+	b, _ := v.(bool)
+	return b
 }
 
 func jsonInt64(m map[string]any, key string) (int64, bool) {

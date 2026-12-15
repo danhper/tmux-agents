@@ -312,3 +312,165 @@ func TestClaudeConcurrentSubagentStopsClearAllAndFlipIdle(t *testing.T) {
 		t.Fatalf("expected all subagents cleared and pane idle after concurrent stops, got %+v", ps)
 	}
 }
+
+func TestWaitingClearedAfterApprovalAndContinuationHooks(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := int64(6000)
+	envMap := map[string]string{"TMUX_PANE": "%101"}
+
+	run := func(agent, ev, body string) {
+		t.Helper()
+		var out bytes.Buffer
+		if err := Run(context.Background(), Env{
+			Store:        store,
+			NotifyConfig: &notify.Config{Enabled: false},
+			Getenv:       func(k string) string { return envMap[k] },
+			Now:          func() time.Time { return time.Unix(now, 0) },
+			Stdin:        strings.NewReader(body),
+			Stdout:       &out,
+		}, agent, ev); err != nil {
+			t.Fatalf("Run(%s, %s): %v", agent, ev, err)
+		}
+	}
+
+	assertWaiting := func(reason string) {
+		t.Helper()
+		ps, _ := store.ReadPane("%101")
+		if ps == nil || ps.Status != state.StatusWaiting || !ps.Attention || ps.WaitReason != reason {
+			t.Fatalf("expected waiting (%s), got %+v", reason, ps)
+		}
+	}
+	assertRunningClear := func(label string) {
+		t.Helper()
+		ps, _ := store.ReadPane("%101")
+		if ps == nil || ps.Status != state.StatusRunning || ps.Attention || ps.WaitReason != "" || ps.StartedAt != 6000 {
+			t.Fatalf("%s: expected running with cleared wait state and preserved StartedAt=6000, got %+v", label, ps)
+		}
+	}
+
+	// Start a normal Claude turn.
+	run("claude", "user-prompt-submit", `{"cwd":"/repo","session_id":"s1","prompt":"bootstrap project"}`)
+
+	// 1. Approval needed -> PostToolUse clears waiting back to running.
+	now += 5
+	run("claude", "notification", `{"cwd":"/repo","session_id":"s1","notification_type":"permission_prompt"}`)
+	assertWaiting("permission_prompt")
+
+	now += 5
+	run("claude", "activity-log", `{"cwd":"/repo","session_id":"s1","tool_name":"Write","tool_input":{"file_path":"/repo/main.go"}}`)
+	assertRunningClear("after PostToolUse")
+
+	// 2. Approval needed -> CwdChanged clears waiting back to running.
+	now += 5
+	run("claude", "notification", `{"cwd":"/repo","session_id":"s1","notification_type":"permission_prompt"}`)
+	assertWaiting("permission_prompt")
+
+	now += 5
+	run("claude", "cwd-changed", `{"cwd":"/repo/.claude/worktrees/bootstrap","session_id":"s1"}`)
+	assertRunningClear("after CwdChanged")
+
+	// 3. Approval needed -> SubagentStart clears waiting back to running.
+	now += 5
+	run("claude", "notification", `{"cwd":"/repo","session_id":"s1","notification_type":"permission_prompt"}`)
+	assertWaiting("permission_prompt")
+
+	now += 5
+	run("claude", "subagent-start", `{"agent_type":"general-purpose","agent_id":"sub-1","session_id":"s1"}`)
+	assertRunningClear("after SubagentStart")
+
+	// 4. SubagentStop does NOT prematurely clear a parent's active approval prompt.
+	now += 5
+	run("claude", "notification", `{"cwd":"/repo","session_id":"s1","notification_type":"permission_prompt"}`)
+	assertWaiting("permission_prompt")
+
+	now += 5
+	run("claude", "subagent-stop", `{"agent_type":"general-purpose","agent_id":"sub-1","session_id":"s1"}`)
+	assertWaiting("permission_prompt")
+
+	// 5. TaskCreated clears waiting back to running.
+	now += 5
+	run("claude", "task-created", `{"task_id":"1","task_subject":"build"}`)
+	assertRunningClear("after TaskCreated")
+
+	// 6. Elicitation dialog -> ElicitationResult clears waiting back to running.
+	now += 5
+	run("claude", "notification", `{"cwd":"/repo","session_id":"s1","notification_type":"elicitation_dialog"}`)
+	assertWaiting("elicitation_dialog")
+
+	now += 5
+	run("claude", "elicitation-result", `{"cwd":"/repo","session_id":"s1"}`)
+	assertRunningClear("after ElicitationResult")
+
+	// 7. PermissionDenied -> PostToolUse clears waiting when agent continues with another tool.
+	now += 5
+	run("claude", "permission-denied", `{"cwd":"/repo","session_id":"s1"}`)
+	assertWaiting("permission_denied")
+
+	now += 5
+	run("claude", "activity-log", `{"cwd":"/repo","session_id":"s1","tool_name":"Read","tool_input":{"file_path":"/repo/README.md"}}`)
+	assertRunningClear("after PermissionDenied + PostToolUse")
+
+	// 8. Approval needed -> PostToolUseFailure (non-interrupt error) clears waiting back to running and logs activity.
+	now += 5
+	run("claude", "notification", `{"cwd":"/repo","session_id":"s1","notification_type":"permission_prompt"}`)
+	assertWaiting("permission_prompt")
+
+	now += 5
+	run("claude", "tool-failure", `{"cwd":"/repo","session_id":"s1","tool_name":"Bash","tool_input":{"command":"go test ./..."},"error":"exit status 1","is_interrupt":false}`)
+	assertRunningClear("after non-interrupt PostToolUseFailure")
+
+	entries, err := store.ReadActivity("%101")
+	if err != nil || len(entries) == 0 || entries[len(entries)-1].Tool != "Bash" {
+		t.Fatalf("expected failed Bash logged to activity, got err=%v entries=%+v", err, entries)
+	}
+
+	// 9. Approval needed -> PostToolUseFailure (is_interrupt=true) clears waiting and transitions to idle.
+	now += 5
+	run("claude", "notification", `{"cwd":"/repo","session_id":"s1","notification_type":"permission_prompt"}`)
+	assertWaiting("permission_prompt")
+
+	now += 5
+	run("claude", "tool-failure", `{"cwd":"/repo","session_id":"s1","tool_name":"Bash","tool_input":{"command":"rm -rf tmp"},"error":"interrupted","is_interrupt":true}`)
+	ps, _ := store.ReadPane("%101")
+	if ps == nil || ps.Status != state.StatusIdle || ps.Attention || ps.WaitReason != "" || ps.ParentRunning || ps.StartedAt != 0 {
+		t.Fatalf("expected idle with cleared wait state after interrupt tool-failure, got %+v", ps)
+	}
+}
+
+func TestOpenCodeWaitingClearedByActivityLog(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := int64(7000)
+	envMap := map[string]string{"TMUX_PANE": "%23"}
+
+	run := func(ev, body string) {
+		t.Helper()
+		if err := Run(context.Background(), Env{
+			Store:        store,
+			NotifyConfig: &notify.Config{Enabled: false},
+			Getenv:       func(k string) string { return envMap[k] },
+			Now:          func() time.Time { return time.Unix(now, 0) },
+			Stdin:        strings.NewReader(body),
+		}, "opencode", ev); err != nil {
+			t.Fatalf("Run(opencode, %s): %v", ev, err)
+		}
+	}
+
+	run("user-prompt-submit", `{"cwd":"/repo","session_id":"ses_1","prompt":"apply patch"}`)
+	run("notification", `{"cwd":"/repo","session_id":"ses_1","wait_reason":"permission_prompt"}`)
+	ps, _ := store.ReadPane("%23")
+	if ps == nil || ps.Status != state.StatusWaiting || !ps.Attention || ps.WaitReason != "permission_prompt" {
+		t.Fatalf("expected waiting state, got %+v", ps)
+	}
+
+	run("activity-log", `{"cwd":"/repo","session_id":"ses_1","tool_name":"bash","tool_input":{"command":"just check"}}`)
+	ps, _ = store.ReadPane("%23")
+	if ps == nil || ps.Status != state.StatusRunning || ps.Attention || ps.WaitReason != "" {
+		t.Fatalf("expected waiting state cleared after opencode tool completion, got %+v", ps)
+	}
+}
