@@ -179,7 +179,14 @@ type PaneState struct {
 	NotificationRunID     string                  `json:"notification_run_id,omitempty"`
 	NotifyCooldowns       map[string]NotifyRecord `json:"notify_cooldowns,omitempty"`
 	PendingWorktreeRemove bool                    `json:"pending_worktree_remove,omitempty"`
-	UpdatedAt             int64                   `json:"updated_at,omitempty"`
+	// Repository identity recorded by hooks so other machines can group this pane
+	// without running git remotely. RepoCwd is the directory the values were probed for.
+	RepoKey    string `json:"repo_key,omitempty"`
+	RepoName   string `json:"repo_name,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	IsWorktree bool   `json:"is_worktree,omitempty"`
+	RepoCwd    string `json:"repo_cwd,omitempty"`
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
 }
 
 // ActivityEntry is a single tool call or turn-barrier entry stored in a pane's activity ring.

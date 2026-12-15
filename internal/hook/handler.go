@@ -12,6 +12,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/adapter"
 	"github.com/danhper/tmux-agents/internal/cmdlabel"
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
+	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/notify"
 	"github.com/danhper/tmux-agents/internal/proc"
 	"github.com/danhper/tmux-agents/internal/state"
@@ -29,6 +30,8 @@ type Env struct {
 	PID          int
 	Stdin        io.Reader
 	Stdout       io.Writer
+	// ProbeRepo resolves repository identity for a directory (default: gitinfo.ProbeRepo).
+	ProbeRepo func(ctx context.Context, dir string) gitinfo.RepoIdentity
 }
 
 // Run processes `tmux-agents hook <agent> <eventName>` and writes any required stdout contract.
@@ -312,10 +315,38 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		resolvedCwd = state.ResolveWorkspaceCwd(panePath, ev.Cwd, ev.WorkspacePaths)
 	}
 
+	// Record the repository for other machines. The probe runs before taking the pane
+	// lock, and only when the cwd changed or a turn/session starts (hooks run on every tool call).
+	var repoID *gitinfo.RepoIdentity
+	repoCwd := ""
+	if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop {
+		prev, _ := env.Store.ReadPane(paneID)
+		repoCwd = resolvedCwd
+		if repoCwd == "" && prev != nil {
+			repoCwd = prev.Cwd
+		}
+		starts := ev.Kind == adapter.EventSessionStart || ev.Kind == adapter.EventUserPromptSubmit
+		if repoCwd != "" && (prev == nil || prev.RepoCwd != repoCwd || starts) {
+			probe := env.ProbeRepo
+			if probe == nil {
+				probe = gitinfo.ProbeRepo
+			}
+			id := probe(ctx, repoCwd)
+			repoID = &id
+		}
+	}
+
 	var notifyTitle, notifyBody string
 	updated, err := env.Store.UpdatePane(paneID, func(p *state.PaneState) {
 		if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop {
 			updateMeta(p, ev, resolvedCwd, claudeCfgDir, codexHome)
+			if repoID != nil {
+				p.RepoKey = repoID.GroupKey
+				p.RepoName = repoID.GroupName
+				p.Branch = repoID.Branch
+				p.IsWorktree = repoID.IsWorktree
+				p.RepoCwd = repoCwd
+			}
 		} else {
 			if p.Agent == state.AgentUnknown && ev.Agent != state.AgentUnknown {
 				p.Agent = ev.Agent
