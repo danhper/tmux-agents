@@ -53,6 +53,6 @@ run *args:
 clean:
     rm -rf bin/
 
-# Re-record the README demo GIF (needs vhs)
+# Re-record the README demo GIF with real agents (needs asciinema, agg, claude, codex, agy)
 demo:
-    vhs demo/demo.tape
+    demo/record.sh

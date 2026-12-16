@@ -2,7 +2,7 @@
 
 A fast tmux sidebar TUI for monitoring AI coding agents (**Claude Code**, **Codex**, **OpenCode**, **Cursor**, and **Antigravity / `agy`**) across all sessions, windows, and panes in real time.
 
-![tmux-agents demo: the sidebar tracks four agents, jumps to one that needs approval, and shows its Git changes](demo/demo.gif)
+![tmux-agents demo: real Claude Code, Codex and Antigravity sessions on three projects; the sidebar jumps to the one awaiting approval, then shows its Git changes](demo/demo.gif)
 
 ## Features
 
@@ -132,7 +132,7 @@ tmux-agents self-update --dry-run   # preview without modifying files
 just check        # fmt-check, vet, test, build
 just test-race    # race detector tests
 just test-update  # regenerate TUI golden snapshots
-just demo         # re-record demo/demo.gif (requires vhs)
+just demo         # re-record demo/demo.gif with real agents (see demo/record.sh)
 ```
 
 ## Credits
