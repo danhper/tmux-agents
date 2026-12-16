@@ -487,7 +487,7 @@ func fetchRelease(ctx context.Context, client *http.Client, apiBase, repo, tag, 
 	if err != nil {
 		return Release{}, fmt.Errorf("fetch release metadata: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -521,7 +521,7 @@ func fetchExpectedChecksum(ctx context.Context, client *http.Client, checksumsUR
 	if err != nil {
 		return "", fmt.Errorf("download checksums.txt: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download checksums.txt returned HTTP %d", resp.StatusCode)
@@ -555,7 +555,7 @@ func downloadToTemp(ctx context.Context, client *http.Client, assetURL, currentV
 	if err != nil {
 		return "", "", fmt.Errorf("download release archive: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return "", "", fmt.Errorf("download release archive returned HTTP %d", resp.StatusCode)
@@ -591,7 +591,7 @@ func extractAndReplace(archivePath, targetPath string) error {
 	if err != nil {
 		return fmt.Errorf("decompress archive: %w", err)
 	}
-	defer gz.Close()
+	defer func() { _ = gz.Close() }()
 
 	tr := tar.NewReader(gz)
 	var found bool

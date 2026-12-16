@@ -96,7 +96,6 @@ func (m *Model) renderBottomPanel(width, height int, topOffset int) ([]string, b
 	}
 	if headerUsed > width {
 		compactLabels = true
-		headerUsed = measureHeader(sepLabel, true)
 	}
 
 	hits := bottomTabHits{y: topOffset}

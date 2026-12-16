@@ -15,6 +15,10 @@ linters:
         - (*database/sql.Rows).Close
         - os.Remove
         - os.RemoveAll
+        # Output of the command line; there is nowhere to report a failed print.
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
 
 formatters:
   enable:
