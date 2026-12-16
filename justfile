@@ -52,3 +52,7 @@ run *args:
 # Remove build artifacts
 clean:
     rm -rf bin/
+
+# Re-record the README demo GIF (needs vhs)
+demo:
+    vhs demo/demo.tape

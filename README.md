@@ -2,6 +2,10 @@
 
 A fast, pure-Go (`CGO_ENABLED=0`) tmux sidebar TUI that monitors AI coding agents (**Claude Code**, **Codex**, **OpenCode**, **Cursor**, and **Antigravity / `agy`**) across all tmux sessions, windows, and panes in real time.
 
+![tmux-agents demo: the sidebar tracks four agents, jumps to one that needs approval, and shows its Git changes](demo/demo.gif)
+
+<sub>Recorded with [VHS](https://github.com/charmbracelet/vhs) from [`demo/demo.tape`](demo/demo.tape) using scripted agents that fire real hooks; run `vhs demo/demo.tape` to regenerate.</sub>
+
 ## Highlights
 
 - **Single static Go binary** built with Bubble Tea v2, Lip Gloss v2, Cobra, and `modernc.org/sqlite`.
