@@ -415,6 +415,13 @@ func newJumpCmd(streams IO) *cobra.Command {
 				}
 			}
 			model := tui.NewJumpModel(items, opts)
+			telepaneBin := strings.TrimSpace(opts[tmux.OptSidebarTelepaneBin])
+			model.ScreenLoader = func(ctx context.Context, it tui.JumpItem) ([]string, error) {
+				if it.Host != "" {
+					return remote.CapturePane(ctx, telepaneBin, it.Target(), tui.JumpScreenLines)
+				}
+				return tc.CapturePane(ctx, it.PaneID)
+			}
 			prog := tea.NewProgram(model)
 			if _, err := prog.Run(); err != nil {
 				return err

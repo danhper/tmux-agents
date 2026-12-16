@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -251,5 +252,52 @@ func TestOpenRunsBinaryAndReportsFailures(t *testing.T) {
 	}
 	if err := Open(t.Context(), filepath.Join(dir, "missing"), "x:%1"); !errors.Is(err, ErrBinaryNotFound) {
 		t.Fatalf("expected ErrBinaryNotFound, got %v", err)
+	}
+}
+
+func TestCapturePaneRunsBinaryAndReturnsRows(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "args")
+	okBin := filepath.Join(dir, "fake-telepane")
+	writeRaw(t, okBin, "#!/bin/sh\necho \"$@\" > "+log+"\nprintf 'first\\n  indented\\n\\nlast\\n\\n\\n'\n")
+	oldBin := filepath.Join(dir, "old-telepane")
+	writeRaw(t, oldBin, "#!/bin/sh\necho 'unknown command \"capture\" for \"telepane\"' >&2\nexit 1\n")
+	emptyBin := filepath.Join(dir, "empty-telepane")
+	writeRaw(t, emptyBin, "#!/bin/sh\nexit 0\n")
+	slowBin := filepath.Join(dir, "slow-telepane")
+	writeRaw(t, slowBin, "#!/bin/sh\nexec sleep 30\n")
+	for _, b := range []string{okBin, oldBin, emptyBin, slowBin} {
+		if err := os.Chmod(b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := CapturePane(t.Context(), okBin, "atlas:%12", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"first", "  indented", "", "last"}; !slices.Equal(rows, want) {
+		t.Fatalf("rows = %q, want %q", rows, want)
+	}
+	if got, _ := os.ReadFile(log); string(got) != "capture --lines 8 atlas:%12\n" {
+		t.Fatalf("args: %q", got)
+	}
+
+	if _, err := CapturePane(t.Context(), oldBin, "atlas:%12", 8); err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("old telepane: err = %v", err)
+	}
+	if rows, err := CapturePane(t.Context(), emptyBin, "atlas:%12", 8); err != nil || len(rows) != 0 {
+		t.Fatalf("empty screen: rows = %q, err = %v", rows, err)
+	}
+	if _, err := CapturePane(t.Context(), filepath.Join(dir, "missing"), "atlas:%12", 8); !errors.Is(err, ErrBinaryNotFound) {
+		t.Fatalf("missing binary: err = %v", err)
+	}
+
+	start := time.Now()
+	if _, err := CapturePane(t.Context(), slowBin, "atlas:%12", 8); err == nil {
+		t.Fatal("a command that hangs must fail")
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("timeout not applied: took %s", took)
 	}
 }

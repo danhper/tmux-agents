@@ -8,10 +8,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	sessions "github.com/baum-ai/agentsessions/titles"
 
@@ -535,6 +537,68 @@ func isWordBoundary(r rune) bool {
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 
+const (
+	// JumpScreenLines is how many rows of a pane's screen are requested; the preview
+	// shows the last few of them that fit.
+	JumpScreenLines = 12
+	// jumpRemoteDelay is how long the selection must rest on a remote item before its
+	// screen is requested, so that holding an arrow key does not start a request per row.
+	jumpRemoteDelay = 120 * time.Millisecond
+	// jumpScreenTimeout bounds one load.
+	jumpScreenTimeout = 3 * time.Second
+)
+
+// ScreenLoader returns the rows a pane shows, as plain text. An error or an empty result
+// leaves the preview as it is without a screen.
+type ScreenLoader func(ctx context.Context, it JumpItem) ([]string, error)
+
+// screenLoadedMsg delivers the result of a ScreenLoader call.
+type screenLoadedMsg struct {
+	key  string
+	rows []string
+	err  error
+}
+
+// screenDueMsg fires after jumpRemoteDelay: the load of a remote item may start if the
+// selection is still on it.
+type screenDueMsg struct{ key string }
+
+// screenKey identifies an item's pane across machines. Item.Target is empty for local
+// panes, so they get a key of their own.
+func (it JumpItem) screenKey() string {
+	if t := it.Target(); t != "" {
+		return t
+	}
+	return "local:" + it.PaneID
+}
+
+// wantsScreen reports whether the preview has nothing but the screen to show for it.
+func (it JumpItem) wantsScreen() bool {
+	return it.PaneID != "" && it.Prompt == "" && it.LatestResponse == ""
+}
+
+// cleanScreenRows makes rows safe to print in the popup: no escape sequences, no control
+// characters, no blank rows.
+func cleanScreenRows(rows []string) []string {
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		r = strings.Map(func(c rune) rune {
+			if c == '\t' {
+				return ' '
+			}
+			if unicode.IsControl(c) {
+				return -1
+			}
+			return c
+		}, ansi.Strip(r))
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		out = append(out, strings.TrimRight(r, " "))
+	}
+	return out
+}
+
 // JumpModel implements a standalone Bubble Tea v2 go-to-anything picker intended for
 // `tmux display-popup -E`.
 type JumpModel struct {
@@ -549,6 +613,18 @@ type JumpModel struct {
 	Icons  theme.StatusIcons
 	Width  int
 	Height int
+
+	// ScreenLoader fetches a pane's screen for the preview of items that have no prompt
+	// or response. Nil turns the feature off.
+	ScreenLoader ScreenLoader
+
+	// screens holds the loaded rows by screenKey; an entry with no rows records a load
+	// that failed or found nothing, so it is not repeated.
+	screens map[string][]string
+	// loading holds the keys of the loads in flight.
+	loading map[string]bool
+	// lastKey is the key of the item the selection was on when Update last returned.
+	lastKey string
 
 	rowYStart int
 	// sharedWindows holds the windows that more than one item lives in. Only their
@@ -565,6 +641,8 @@ func NewJumpModel(items []JumpItem, opts map[string]string) *JumpModel {
 		Width:         72,
 		Height:        18,
 		sharedWindows: map[string]bool{},
+		screens:       map[string][]string{},
+		loading:       map[string]bool{},
 	}
 	seen := map[string]bool{}
 	for _, it := range items {
@@ -592,10 +670,87 @@ func (m *JumpModel) refilter() {
 	m.Scroll = 0
 }
 
-func (m *JumpModel) Init() tea.Cmd { return nil }
+// Init loads the screen of the item selected when the popup opens.
+func (m *JumpModel) Init() tea.Cmd { return m.screenCmd() }
+
+// selectedItem returns the item the selection is on.
+func (m *JumpModel) selectedItem() (JumpItem, bool) {
+	if m.Selected < 0 || m.Selected >= len(m.Filtered) {
+		return JumpItem{}, false
+	}
+	return m.Filtered[m.Selected], true
+}
+
+// screenCmd returns the command that loads the screen of the selected item, when the
+// selection has just moved onto an item that needs one. Remote items wait first.
+func (m *JumpModel) screenCmd() tea.Cmd {
+	it, ok := m.selectedItem()
+	if !ok {
+		m.lastKey = ""
+		return nil
+	}
+	key := it.screenKey()
+	if key == m.lastKey {
+		return nil
+	}
+	m.lastKey = key
+	if m.ScreenLoader == nil || !it.wantsScreen() || m.hasScreen(key) {
+		return nil
+	}
+	if it.Host == "" {
+		return m.loadScreen(it)
+	}
+	return tea.Tick(jumpRemoteDelay, func(time.Time) tea.Msg { return screenDueMsg{key: key} })
+}
+
+func (m *JumpModel) hasScreen(key string) bool {
+	_, done := m.screens[key]
+	return done || m.loading[key]
+}
+
+// loadScreen starts the load off the UI goroutine.
+func (m *JumpModel) loadScreen(it JumpItem) tea.Cmd {
+	key := it.screenKey()
+	loader := m.ScreenLoader
+	m.loading[key] = true
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), jumpScreenTimeout)
+		defer cancel()
+		rows, err := loader(ctx, it)
+		return screenLoadedMsg{key: key, rows: rows, err: err}
+	}
+}
 
 func (m *JumpModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	model, cmd := m.update(msg)
+	if cmd == nil {
+		return model, m.screenCmd()
+	}
+	if next := m.screenCmd(); next != nil {
+		cmd = tea.Batch(cmd, next)
+	}
+	return model, cmd
+}
+
+func (m *JumpModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case screenDueMsg:
+		if it, ok := m.selectedItem(); ok && it.screenKey() == msg.key && it.wantsScreen() &&
+			m.ScreenLoader != nil && !m.hasScreen(msg.key) {
+			return m, m.loadScreen(it)
+		}
+		return m, nil
+
+	case screenLoadedMsg:
+		delete(m.loading, msg.key)
+		// Failures are remembered too, as an empty screen.
+		var rows []string
+		if msg.err == nil {
+			rows = cleanScreenRows(msg.rows)
+		}
+		m.screens[msg.key] = rows
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.Width = msg.Width
 		m.Height = msg.Height
@@ -810,6 +965,12 @@ func (m *JumpModel) renderJumpPreview(width, maxLines int) []string {
 		} else if sel.Prompt != "" {
 			for _, wl := range wrapText(sel.Prompt, bodyW, rem) {
 				out = append(out, padRight(" "+lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(wl), width))
+			}
+		} else if rows := m.screens[sel.screenKey()]; sel.wantsScreen() && len(rows) > 0 && (len(out) > 0 || sel.Cwd == "") {
+			// Nothing tells this pane apart from its neighbours but its screen.
+			rows = rows[max(len(rows)-rem, 0):]
+			for _, r := range rows {
+				out = append(out, padRight(" "+lipgloss.NewStyle().Foreground(m.Theme.TextMuted).Render(truncateWidth(r, bodyW)), width))
 			}
 		} else if len(out) == 0 && sel.Cwd != "" {
 			out = append(out, padRight(" "+lipgloss.NewStyle().Foreground(m.Theme.TextInactive).Render(truncateWidth(shortenHomePath(sel.Cwd), bodyW)), width))

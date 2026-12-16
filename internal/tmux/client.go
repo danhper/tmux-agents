@@ -3,6 +3,7 @@ package tmux
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -260,6 +261,26 @@ func (c *Client) PaneCurrentPath(ctx context.Context, paneID string) string {
 		return ""
 	}
 	return strings.TrimSpace(out)
+}
+
+// CapturePane returns the visible text of a pane as plain rows (no escape sequences),
+// without the trailing blank rows.
+func (c *Client) CapturePane(ctx context.Context, paneID string) ([]string, error) {
+	if c == nil || c.Runner == nil || paneID == "" {
+		return nil, errors.New("no pane to capture")
+	}
+	out, err := c.Runner.Run(ctx, "capture-pane", "-p", "-t", paneID)
+	if err != nil {
+		return nil, err
+	}
+	return trimBlankTail(strings.Split(out, "\n")), nil
+}
+
+func trimBlankTail(rows []string) []string {
+	for len(rows) > 0 && strings.TrimSpace(rows[len(rows)-1]) == "" {
+		rows = rows[:len(rows)-1]
+	}
+	return rows
 }
 
 // CurrentWindowAndPane returns the window ID and active pane ID for the current tmux context.

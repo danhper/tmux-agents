@@ -361,3 +361,23 @@ func TestOptionEnabled(t *testing.T) {
 		t.Error("an unset option must count as on")
 	}
 }
+
+func TestCapturePaneReturnsPlainRowsWithoutTrailingBlanks(t *testing.T) {
+	r := &fakeRunner{responses: map[string]string{
+		"capture-pane -p -t %4": "one\n  two\n\nfour\n  \n",
+	}}
+	c := &Client{Runner: r}
+	rows, err := c.CapturePane(context.Background(), "%4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"one", "  two", "", "four"}; strings.Join(rows, "|") != strings.Join(want, "|") {
+		t.Fatalf("rows = %q, want %q", rows, want)
+	}
+	if len(r.calls) != 1 || strings.Join(r.calls[0], " ") != "capture-pane -p -t %4" {
+		t.Fatalf("calls = %v", r.calls)
+	}
+	if _, err := c.CapturePane(context.Background(), ""); err == nil {
+		t.Fatal("an empty pane id must fail")
+	}
+}
