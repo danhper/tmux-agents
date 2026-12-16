@@ -256,17 +256,26 @@ func newSetupCmd(streams IO) *cobra.Command {
 			}
 			if target == "telepane" {
 				if !installFlag {
+					fmt.Fprintln(streams.Out, setup.TelepaneInventoryBlock())
 					fmt.Fprintln(streams.Out, strings.TrimRight(setup.TelepaneMirrorBlock(opts), "\n"))
 					return nil
 				}
-				path, changed, err := setup.InstallTelepane(opts)
+				res, err := setup.InstallTelepane(opts)
 				if err != nil {
 					return err
 				}
-				if changed {
-					fmt.Fprintf(streams.Out, "Added the %s mirror to %s\n", setup.TelepaneMirrorName, path)
-				} else {
-					fmt.Fprintf(streams.Out, "%s already declares a %s mirror; nothing changed\n", path, setup.TelepaneMirrorName)
+				if res.AddedInventory {
+					fmt.Fprintf(streams.Out, "Added [inventory] to %s so telepane publishes %s\n", res.Path, tmux.OptPaneRole)
+				}
+				if res.AddedMirror {
+					fmt.Fprintf(streams.Out, "Added the %s mirror to %s\n", setup.TelepaneMirrorName, res.Path)
+				}
+				if res.ManualInventory {
+					fmt.Fprintf(streams.Out, "%s has an [inventory] table that does not publish %s: add %q to its options, or this machine's sidebar panes are listed as shells on your other machines\n", res.Path, tmux.OptPaneRole, tmux.OptPaneRole)
+				}
+				if !res.Changed() {
+					fmt.Fprintf(streams.Out, "%s already has what tmux-agents needs; nothing changed\n", res.Path)
+					return nil
 				}
 				fmt.Fprintln(streams.Out, "Next: run `telepane service restart` so telepane picks up the change, on every machine you want to see here.")
 				return nil
@@ -287,7 +296,7 @@ func newSetupCmd(streams IO) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&installFlag, "install", false, "Merge hooks directly into the agent's config file (creates .bak backup); for telepane, add the mirror to its config")
+	cmd.Flags().BoolVar(&installFlag, "install", false, "Merge hooks directly into the agent's config file (creates .bak backup); for telepane, add the mirror and the published pane role to its config")
 	cmd.Flags().StringVar(&binaryFlag, "binary", "", "Binary path/command to write into hook entries (default: tmux-agents)")
 	return cmd
 }
@@ -397,11 +406,13 @@ func newJumpCmd(streams IO) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if remotePanes, _, err := remote.Load(remote.Dir(streams.Getenv)); err == nil && len(remotePanes) > 0 {
-				items = append(items, tui.LoadRemoteJumpItems(remotePanes)...)
-				tui.SortJumpItems(items)
-			}
 			opts := tc.GlobalOptions(ctx)
+			if agents, others, _, err := remote.LoadAll(remote.Dir(streams.Getenv)); err == nil {
+				if added := tui.RemoteJumpItems(agents, others, opts); len(added) > 0 {
+					items = append(items, added...)
+					tui.SortJumpItems(items)
+				}
+			}
 			model := tui.NewJumpModel(items, opts)
 			prog := tea.NewProgram(model)
 			if _, err := prog.Run(); err != nil {

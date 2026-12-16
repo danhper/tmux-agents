@@ -7,6 +7,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/danhper/tmux-agents/internal/remote"
 	"github.com/danhper/tmux-agents/internal/state"
 )
 
@@ -38,6 +39,74 @@ func TestSortAndFilterJumpItemsRanksAgentsFirst(t *testing.T) {
 	filtered = FilterJumpItems(items, "fish")
 	if len(filtered) != 1 || filtered[0].PaneID != "%10" {
 		t.Fatalf("expected %%10 for 'fish', got %+v", filtered)
+	}
+}
+
+func TestRemotePanesWithoutAnAgentInThePicker(t *testing.T) {
+	studio := remote.Host{Name: "studio", Connected: true}
+	atlas := remote.Host{Name: "atlas", Connected: true}
+	remoteItems := LoadRemoteOtherJumpItems([]remote.OtherPane{
+		{Host: studio, PaneID: "%7", SessionName: "main", WindowName: "logs", Command: "tail", Cwd: "/Users/u/work/api"},
+		{Host: atlas, PaneID: "%3", SessionName: "main", WindowName: "fish", Command: "fish", Title: "atlas", Cwd: "/home/u"},
+		{Host: atlas, PaneID: "%4", Title: "only a title"},
+		{Host: atlas, PaneID: "%5"},
+	})
+	if len(remoteItems) != 4 {
+		t.Fatalf("items: %+v", remoteItems)
+	}
+	logs := remoteItems[0]
+	if logs.IsAgent || logs.Title != "logs (tail)" || logs.RepoName != "api" || logs.Target() != "studio:%7" || logs.HostOffline {
+		t.Fatalf("logs item: %+v", logs)
+	}
+	if remoteItems[1].Title != "fish" || remoteItems[2].Title != "only a title" || remoteItems[3].Title != "%5" {
+		t.Fatalf("titles: %q %q %q", remoteItems[1].Title, remoteItems[2].Title, remoteItems[3].Title)
+	}
+
+	items := append([]JumpItem{
+		{PaneID: "%10", SessionName: "z", Command: "fish", Title: "local shell"},
+		{Host: "studio", PaneID: "%1", Title: "Remote agent", IsAgent: true, Agent: state.AgentCodex, Status: state.StatusIdle},
+	}, remoteItems[:2]...)
+	SortJumpItems(items)
+	var order []string
+	for _, it := range items {
+		order = append(order, it.Host+it.PaneID)
+	}
+	// Agents, then this machine's panes, then each other machine's.
+	if got, want := strings.Join(order, " "), "studio%1 %10 atlas%3 studio%7"; got != want {
+		t.Fatalf("order %q, want %q", got, want)
+	}
+
+	if f := FilterJumpItems(items, "studio tail"); len(f) != 1 || f[0].PaneID != "%7" {
+		t.Fatalf("filter by host and command: %+v", f)
+	}
+
+	m := NewJumpModel(items, nil)
+	m.Width, m.Height = 90, 12
+	if row := ansi.Strip(m.renderJumpRow(logs, 90, false)); !strings.Contains(row, "logs (tail)") || !strings.Contains(row, "api · main · studio") {
+		t.Fatalf("row: %q", row)
+	}
+}
+
+func TestRemotePanesWithoutAnAgentCanBeTurnedOff(t *testing.T) {
+	host := remote.Host{Name: "studio", Connected: true}
+	agents := []remote.Pane{{Host: host, PaneID: "%1", State: state.PaneState{PaneID: "%1", Agent: state.AgentCodex}}}
+	others := []remote.OtherPane{{Host: host, PaneID: "%2", Command: "fish"}}
+	ids := func(opts map[string]string) string {
+		var out []string
+		for _, it := range RemoteJumpItems(agents, others, opts) {
+			out = append(out, it.PaneID)
+		}
+		return strings.Join(out, " ")
+	}
+	const opt = "@sidebar_jump_remote_panes"
+	if got := ids(nil); got != "%1 %2" {
+		t.Errorf("unset: %q, want both panes", got)
+	}
+	if got := ids(map[string]string{opt: "on"}); got != "%1 %2" {
+		t.Errorf("on: %q, want both panes", got)
+	}
+	if got := ids(map[string]string{opt: "off"}); got != "%1" {
+		t.Errorf("off: %q, want the agent session only", got)
 	}
 }
 

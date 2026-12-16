@@ -1,5 +1,5 @@
-// Package remote reads the files telepane maintains about agent sessions running on
-// the user's other machines: the per-host pane lists and the mirrored tmux-agents state.
+// Package remote reads the files telepane maintains about the user's other machines:
+// the per-host pane lists and the mirrored tmux-agents state of their agent sessions.
 package remote
 
 import (
@@ -37,6 +37,21 @@ type Pane struct {
 
 // Target returns the "host:pane" identifier understood by `telepane open`.
 func (p Pane) Target() string { return p.Host.Name + ":" + p.PaneID }
+
+// OtherPane is a pane on another machine that runs no agent session tmux-agents knows
+// about: a shell or any other program.
+type OtherPane struct {
+	Host        Host
+	PaneID      string // remote pane id, e.g. "%12"
+	SessionName string
+	WindowName  string
+	Command     string
+	Title       string
+	Cwd         string
+}
+
+// Target returns the "host:pane" identifier understood by `telepane open`.
+func (p OtherPane) Target() string { return p.Host.Name + ":" + p.PaneID }
 
 // mirrorName is the telepane [[mirror]] name under which tmux-agents state is synced.
 const mirrorName = "tmux-agents"
@@ -93,6 +108,7 @@ type hostPane struct {
 	Window      string            `json:"window"`
 	WindowIndex int               `json:"window_index"`
 	Command     string            `json:"command"`
+	Title       string            `json:"title"`
 	Path        string            `json:"path"`
 	Dead        bool              `json:"dead"`
 	Options     map[string]string `json:"options"`
@@ -101,14 +117,22 @@ type hostPane struct {
 // Load reads every host file and the mirrored agent state and returns the remote agent
 // panes plus the known hosts. A missing runtime directory yields no panes and no error.
 func Load(dir string) ([]Pane, []Host, error) {
+	panes, _, hosts, err := LoadAll(dir)
+	return panes, hosts, err
+}
+
+// LoadAll is Load plus the panes of connected hosts that run no agent session. Sidebar
+// panes and panes that are themselves telepane viewers are in neither list.
+func LoadAll(dir string) ([]Pane, []OtherPane, []Host, error) {
 	entries, err := os.ReadDir(filepath.Join(dir, "hosts"))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil, nil
+			return nil, nil, nil, nil
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var panes []Pane
+	var others []OtherPane
 	var hosts []Host
 	for _, e := range entries {
 		name := e.Name()
@@ -132,11 +156,27 @@ func Load(dir string) ([]Pane, []Host, error) {
 			host.LastSeen = time.Unix(hf.LastSeen, 0)
 		}
 		hosts = append(hosts, host)
-		panes = append(panes, loadHostPanes(dir, stem, host, hf)...)
+		agents, rest := loadHostPanes(dir, stem, host, hf)
+		panes = append(panes, agents...)
+		others = append(others, rest...)
 	}
 	slices.SortStableFunc(hosts, func(a, b Host) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortStableFunc(panes, func(a, b Pane) int { return strings.Compare(a.Host.Name, b.Host.Name) })
-	return panes, hosts, nil
+	slices.SortStableFunc(others, func(a, b OtherPane) int { return strings.Compare(a.Host.Name, b.Host.Name) })
+	return panes, others, hosts, nil
+}
+
+// isSidebar reports whether a remote pane is a tmux-agents sidebar. The role option is
+// only known when the remote telepane publishes it (`tmux-agents setup telepane`), so the
+// command is checked as well.
+func (hp hostPane) isSidebar() bool {
+	return hp.Options[tmux.OptPaneRole] == tmux.RoleSidebar || filepath.Base(hp.Command) == "tmux-agents"
+}
+
+// isViewer reports whether a remote pane is a telepane viewer: a window on the other
+// machine that shows a pane living elsewhere, which is listed where it lives.
+func (hp hostPane) isViewer() bool {
+	return hp.Options[tmux.OptTelepaneTarget] != "" || filepath.Base(hp.Command) == "telepane"
 }
 
 type mirroredPane struct {
@@ -145,12 +185,12 @@ type mirroredPane struct {
 	activityEnc string
 }
 
-func loadHostPanes(dir, stem string, host Host, hf hostFile) []Pane {
+// loadHostPanes splits the live panes of one host into agent panes, which have mirrored
+// agent state, and the rest. The rest is only reported for a connected host: the panes
+// of a host that cannot be reached are stale and cannot be opened.
+func loadHostPanes(dir, stem string, host Host, hf hostFile) ([]Pane, []OtherPane) {
 	root := filepath.Join(dir, "mirror", stem, mirrorName)
-	servers, err := os.ReadDir(root)
-	if err != nil {
-		return nil
-	}
+	servers, _ := os.ReadDir(root)
 	// Several server-key directories can exist (some stale): keep the newest state per pane.
 	best := map[string]mirroredPane{}
 	for _, srv := range servers {
@@ -181,29 +221,43 @@ func loadHostPanes(dir, stem string, host Host, hf hostFile) []Pane {
 		}
 	}
 
-	var out []Pane
+	var agents []Pane
+	var others []OtherPane
 	for _, hp := range hf.Panes {
+		if hp.Dead || hp.isSidebar() {
+			continue
+		}
 		m, ok := best[hp.ID]
-		if !ok || hp.Dead || hp.Options[tmux.OptPaneRole] == tmux.RoleSidebar {
+		// State left behind by an agent that has exited does not make its shell an agent pane.
+		if ok && (m.ps.Agent == state.AgentClaude || !tmux.IsShellCommand(hp.Command)) {
+			cwd := state.ResolveWorkspaceCwd(hp.Path, m.ps.Cwd, m.ps.WorkspacePaths)
+			if cwd == "" {
+				cwd = hp.Path
+			}
+			entries, _ := state.ReadActivityFile(filepath.Join(m.serverDir, "activity", m.activityEnc+".jsonl"))
+			agents = append(agents, Pane{
+				Host:        host,
+				PaneID:      hp.ID,
+				SessionName: hp.Session,
+				WindowName:  hp.Window,
+				Cwd:         cwd,
+				State:       m.ps,
+				Activity:    entries,
+			})
 			continue
 		}
-		if m.ps.Agent != state.AgentClaude && tmux.IsShellCommand(hp.Command) {
+		if !host.Connected || hp.isViewer() {
 			continue
 		}
-		cwd := state.ResolveWorkspaceCwd(hp.Path, m.ps.Cwd, m.ps.WorkspacePaths)
-		if cwd == "" {
-			cwd = hp.Path
-		}
-		entries, _ := state.ReadActivityFile(filepath.Join(m.serverDir, "activity", m.activityEnc+".jsonl"))
-		out = append(out, Pane{
+		others = append(others, OtherPane{
 			Host:        host,
 			PaneID:      hp.ID,
 			SessionName: hp.Session,
 			WindowName:  hp.Window,
-			Cwd:         cwd,
-			State:       m.ps,
-			Activity:    entries,
+			Command:     hp.Command,
+			Title:       hp.Title,
+			Cwd:         hp.Path,
 		})
 	}
-	return out
+	return agents, others
 }

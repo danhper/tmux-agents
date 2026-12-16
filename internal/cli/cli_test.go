@@ -132,7 +132,8 @@ func TestCLISetupTelepane(t *testing.T) {
 	}
 
 	printed := run("setup", "telepane")
-	if !strings.Contains(printed, "[[mirror]]") || !strings.Contains(printed, `path = "/run/user/1000/tmux-agents"`) {
+	if !strings.Contains(printed, "[[mirror]]") || !strings.Contains(printed, `path = "/run/user/1000/tmux-agents"`) ||
+		!strings.Contains(printed, "[inventory]\noptions = [\"@pane_role\"]") {
 		t.Fatalf("unexpected block:\n%s", printed)
 	}
 	if _, err := os.Stat(filepath.Join(cfgDir, "telepane", "config.toml")); err == nil {
@@ -144,7 +145,7 @@ func TestCLISetupTelepane(t *testing.T) {
 		t.Fatalf("missing next step:\n%s", out)
 	}
 	data, err := os.ReadFile(filepath.Join(cfgDir, "telepane", "config.toml"))
-	if err != nil || !strings.Contains(string(data), `name = "tmux-agents"`) {
+	if err != nil || !strings.Contains(string(data), `name = "tmux-agents"`) || !strings.Contains(string(data), `options = ["@pane_role"]`) {
 		t.Fatalf("config not written: %v %s", err, data)
 	}
 	if again := run("setup", "telepane", "--install"); !strings.Contains(again, "nothing changed") {

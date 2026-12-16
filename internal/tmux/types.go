@@ -1,5 +1,7 @@
 package tmux
 
+import "strings"
+
 // Option names stored in tmux.
 const (
 	OptPaneRole   = "@pane_role"
@@ -22,6 +24,9 @@ const (
 	OptSidebarTelepaneBin = "@sidebar_telepane_bin"
 	// OptTelepaneTarget is the window option telepane sets to "host:pane" on windows showing a remote pane.
 	OptTelepaneTarget = "@telepane_target"
+	// OptSidebarJumpRemotePanes turns on or off the other machines' panes that run no
+	// agent (shells and other programs) in the go-to-anything picker. On unless set to off.
+	OptSidebarJumpRemotePanes = "@sidebar_jump_remote_panes"
 
 	OptSidebarFilter     = "@sidebar_filter"
 	OptSidebarCursor     = "@sidebar_cursor"
@@ -56,6 +61,17 @@ type LivePane struct {
 // IsSidebar reports whether this pane is a sidebar instance.
 func (p LivePane) IsSidebar() bool {
 	return p.Role == RoleSidebar
+}
+
+// OptionEnabled reports whether the on/off option name is on in opts. An option that is
+// unset or empty counts as on; "off", "false", "no" and "0" turn it off.
+func OptionEnabled(opts map[string]string, name string) bool {
+	switch strings.ToLower(strings.TrimSpace(opts[name])) {
+	case "off", "false", "no", "0":
+		return false
+	default:
+		return true
+	}
 }
 
 // IsShellCommand reports whether the pane's foreground command is an interactive shell.

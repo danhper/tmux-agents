@@ -212,7 +212,7 @@ func LoadJumpItems(ctx context.Context, tc *tmux.Client, store *state.Store, sc 
 				item.Title = agent.Label()
 			}
 		} else {
-			item.Title = nonAgentTitle(lp)
+			item.Title = nonAgentTitle(lp.Title, lp.WindowName, lp.CurrentCommand, lp.PaneID)
 		}
 
 		items = append(items, item)
@@ -250,6 +250,40 @@ func LoadRemoteJumpItems(panes []remote.Pane) []JumpItem {
 	return items
 }
 
+// RemoteJumpItems returns the picker items for the other machines: their agent sessions,
+// and their panes that run no agent unless @sidebar_jump_remote_panes is off in opts.
+func RemoteJumpItems(agents []remote.Pane, others []remote.OtherPane, opts map[string]string) []JumpItem {
+	items := LoadRemoteJumpItems(agents)
+	if tmux.OptionEnabled(opts, tmux.OptSidebarJumpRemotePanes) {
+		items = append(items, LoadRemoteOtherJumpItems(others)...)
+	}
+	return items
+}
+
+// LoadRemoteOtherJumpItems converts the other machines' panes that run no agent (shells
+// and other programs) into picker items. There is no git information for them: the
+// directory name stands in for the repository.
+func LoadRemoteOtherJumpItems(panes []remote.OtherPane) []JumpItem {
+	items := make([]JumpItem, 0, len(panes))
+	for _, rp := range panes {
+		repo := ""
+		if rp.Cwd != "" {
+			repo = filepath.Base(rp.Cwd)
+		}
+		items = append(items, JumpItem{
+			Host:        rp.Host.Name,
+			PaneID:      rp.PaneID,
+			SessionName: rp.SessionName,
+			WindowName:  rp.WindowName,
+			Command:     rp.Command,
+			Cwd:         rp.Cwd,
+			RepoName:    repo,
+			Title:       nonAgentTitle(rp.Title, rp.WindowName, rp.Command, rp.PaneID),
+		})
+	}
+	return items
+}
+
 func statusOrIdle(s state.PaneStatus) state.PaneStatus {
 	if s == state.StatusUnknown {
 		return state.StatusIdle
@@ -265,10 +299,12 @@ func (it JumpItem) Target() string {
 	return it.Host + ":" + it.PaneID
 }
 
-func nonAgentTitle(lp tmux.LivePane) string {
-	title := strings.TrimSpace(lp.Title)
-	win := strings.TrimSpace(lp.WindowName)
-	cmd := strings.TrimSpace(lp.CurrentCommand)
+// nonAgentTitle names a pane that runs no agent by its window and command, falling
+// back to the pane title and then the pane id.
+func nonAgentTitle(title, win, cmd, paneID string) string {
+	title = strings.TrimSpace(title)
+	win = strings.TrimSpace(win)
+	cmd = strings.TrimSpace(cmd)
 	if win != "" && cmd != "" && win != cmd {
 		return win + " (" + cmd + ")"
 	}
@@ -281,11 +317,12 @@ func nonAgentTitle(lp tmux.LivePane) string {
 	if title != "" {
 		return title
 	}
-	return lp.PaneID
+	return paneID
 }
 
 // SortJumpItems orders items with agents first (by status priority, repo, title),
-// followed by non-agent panes (by session, window, pane).
+// followed by non-agent panes: this machine's, then each other machine's (by session,
+// repo, title).
 func SortJumpItems(items []JumpItem) {
 	slices.SortStableFunc(items, func(a, b JumpItem) int {
 		if a.IsAgent != b.IsAgent {
@@ -304,6 +341,10 @@ func SortJumpItems(items []JumpItem) {
 				return c
 			}
 			return strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
+		}
+		// The empty host of local panes sorts before every host name.
+		if c := strings.Compare(strings.ToLower(a.Host), strings.ToLower(b.Host)); c != 0 {
+			return c
 		}
 		if c := strings.Compare(strings.ToLower(a.SessionName), strings.ToLower(b.SessionName)); c != 0 {
 			return c

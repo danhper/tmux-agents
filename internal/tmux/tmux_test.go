@@ -329,3 +329,18 @@ func TestInitPreservesWindowNameOnSidebarFocus(t *testing.T) {
 		t.Fatalf("window_name while @sidebar_pid pane focused = %q (err=%v), want %q", got, err, `sleep,"tmp"`)
 	}
 }
+
+func TestOptionEnabled(t *testing.T) {
+	const name = "@sidebar_jump_remote_panes"
+	for value, want := range map[string]bool{
+		"": true, "on": true, "1": true, "yes": true, "anything": true,
+		"off": false, "OFF": false, " false ": false, "no": false, "0": false,
+	} {
+		if got := OptionEnabled(map[string]string{name: value}, name); got != want {
+			t.Errorf("%q: enabled = %v, want %v", value, got, want)
+		}
+	}
+	if !OptionEnabled(nil, name) {
+		t.Error("an unset option must count as on")
+	}
+}

@@ -167,6 +167,59 @@ func TestLoadRules(t *testing.T) {
 	}
 }
 
+func TestLoadAllListsPanesWithoutAnAgent(t *testing.T) {
+	dir := t.TempDir()
+	opt := func(k, v string) map[string]any { return map[string]any{"options": map[string]string{k: v}} }
+	writeJSON(t, filepath.Join(dir, "hosts", "atlas.json"), hostDoc("atlas", true,
+		hp("%1", "claude", "/home/u/api", nil),                             // agent
+		hp("%2", "fish", "/home/u/proj", map[string]any{"title": "atlas"}), // shell
+		hp("%3", "zsh", "/home/u/shell", nil),                              // codex back at a shell
+		hp("%4", "claude", "/home/u/nostate", nil),                         // agent tmux-agents has no state for
+		hp("%5", "tmux-agents", "/home/u", nil),                            // sidebar, by command
+		hp("%6", "fish", "/home/u", opt("@pane_role", "sidebar")),          // sidebar, by role
+		hp("%7", "telepane", "/home/u", nil),                               // viewer, by command
+		hp("%8", "fish", "/home/u", opt("@telepane_target", "desk:%3")),    // viewer, by option
+		hp("%9", "fish", "/home/u/dead", map[string]any{"dead": true}),     // dead
+	))
+	writeJSON(t, filepath.Join(dir, "hosts", "gone.json"), hostDoc("gone", false,
+		hp("%1", "fish", "/home/u/old", nil), // host cannot be reached
+	))
+	// A host with no mirrored state at all still has its panes listed.
+	writeJSON(t, filepath.Join(dir, "hosts", "plain.json"), hostDoc("plain", true, hp("%1", "vim", "/srv/www", nil)))
+	mirrorPane(t, dir, "atlas", "k1", state.PaneState{PaneID: "%1", Agent: state.AgentClaude, UpdatedAt: 10})
+	mirrorPane(t, dir, "atlas", "k1", state.PaneState{PaneID: "%3", Agent: state.AgentCodex, UpdatedAt: 10})
+
+	agents, others, hosts, err := LoadAll(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) != 1 || agents[0].PaneID != "%1" || len(hosts) != 3 {
+		t.Fatalf("agents: %+v hosts: %+v", agents, hosts)
+	}
+	got := map[string]OtherPane{}
+	for _, p := range others {
+		got[p.Target()] = p
+	}
+	for _, want := range []string{"atlas:%2", "atlas:%3", "atlas:%4", "plain:%1"} {
+		if _, ok := got[want]; !ok {
+			t.Errorf("missing %s; have %+v", want, others)
+		}
+	}
+	if len(got) != 4 {
+		t.Errorf("unexpected panes: %+v", others)
+	}
+	want := OtherPane{Host: hosts[0], PaneID: "%2", SessionName: "main", WindowName: "api", Command: "fish", Title: "atlas", Cwd: "/home/u/proj"}
+	if p := got["atlas:%2"]; p != want {
+		t.Errorf("pane %%2: %+v, want %+v", p, want)
+	}
+
+	// Load is LoadAll without the second list.
+	panes, _, err := Load(dir)
+	if err != nil || len(panes) != 1 || panes[0].PaneID != "%1" {
+		t.Errorf("Load: %+v %v", panes, err)
+	}
+}
+
 func keys(m map[string]Pane) []string {
 	var out []string
 	for k := range m {
