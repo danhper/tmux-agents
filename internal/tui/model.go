@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	sessions "github.com/baum-ai/agentsessions/titles"
+
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/proc"
@@ -750,24 +751,26 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "h", "left":
-		if m.Focus == FocusFilter {
+		switch m.Focus {
+		case FocusFilter:
 			m.StatusFilter = (m.StatusFilter + 5) % 6
 			m.SelectedIdx = 0
 			m.PaneScroll = 0
 			m.persistFilterOptions()
-		} else if m.Focus == FocusBottom {
+		case FocusBottom:
 			m.cycleBottomTab(-1)
 			return m, m.cmdForActiveBottomTab()
 		}
 		return m, nil
 
 	case "l", "right":
-		if m.Focus == FocusFilter {
+		switch m.Focus {
+		case FocusFilter:
 			m.StatusFilter = (m.StatusFilter + 1) % 6
 			m.SelectedIdx = 0
 			m.PaneScroll = 0
 			m.persistFilterOptions()
-		} else if m.Focus == FocusBottom {
+		case FocusBottom:
 			m.cycleBottomTab(1)
 			return m, m.cmdForActiveBottomTab()
 		}
@@ -1244,10 +1247,6 @@ func (m *Model) setActiveTab(tab BottomTab) {
 	}
 	m.tabByPane[m.noAgentTabKey()] = tab
 	m.BottomScroll = 0
-}
-
-func (m *Model) toggleBottomTab() {
-	m.cycleBottomTab(1)
 }
 
 func (m *Model) cycleBottomTab(delta int) {

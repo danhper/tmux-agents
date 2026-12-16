@@ -90,7 +90,7 @@ func (p *Poller) fetchCodexWithToken(ctx context.Context, accessToken, accountID
 	if err != nil {
 		return AccountUsage{}, errors.New("offline")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return AccountUsage{}, &rateLimitError{

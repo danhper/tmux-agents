@@ -2,7 +2,6 @@ package usage
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,8 +93,4 @@ func writeDiskCache(path string, c diskCache) error {
 	}
 	ok = true
 	return nil
-}
-
-func errNotExist(err error) bool {
-	return errors.Is(err, os.ErrNotExist)
 }

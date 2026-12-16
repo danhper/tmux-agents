@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	sessions "github.com/baum-ai/agentsessions/titles"
+
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/proc"
@@ -370,11 +371,10 @@ func fuzzyScore(text, pattern string) (int, bool) {
 	}
 
 	tRunes := []rune(text)
-	pRunes := []rune(pattern)
 	ti := 0
 	score := 0
 	consec := 0
-	for _, pr := range pRunes {
+	for _, pr := range pattern {
 		found := false
 		for ti < len(tRunes) {
 			if tRunes[ti] == pr {
