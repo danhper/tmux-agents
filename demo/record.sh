@@ -168,6 +168,8 @@ git = next((t for t, e in zip(times, events) if "Unstaged" in json.loads(e)[2]),
 if git is not None:
     end = min(end, git + 0.1)
 events = [e for t, e in zip(times, events) if t <= end]
+# agg draws U+00A0 (Claude Code puts one after its prompt) as a stray glyph.
+events = [e.replace("\\u00a0", " ").replace("\u00a0", " ") for e in events]
 open(path, "w").write("\n".join([header, *events]) + "\n")
 PY
 python3 "$DEMO_DIR/retime.py" "$CAST" "$SEGMENTS" "$SANDBOX/demo.fast.cast"
