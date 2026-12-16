@@ -137,7 +137,7 @@ sleep 1
 "${T[@]}" send-keys -t "$SIDEBAR" BTab
 sleep 3.5
 
-echo "$(now)" > "$SANDBOX/end"
+now > "$SANDBOX/end"
 "${T[@]}" detach-client -a 2>/dev/null || true
 for c in $("${T[@]}" list-clients -F '#{client_name}'); do "${T[@]}" detach-client -t "$c"; done
 wait "$REC" || true
