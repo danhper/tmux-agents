@@ -1,59 +1,40 @@
 # tmux-agents
 
-A fast, pure-Go (`CGO_ENABLED=0`) tmux sidebar TUI that monitors AI coding agents (**Claude Code**, **Codex**, **OpenCode**, **Cursor**, and **Antigravity / `agy`**) across all tmux sessions, windows, and panes in real time.
+A fast tmux sidebar TUI for monitoring AI coding agents (**Claude Code**, **Codex**, **OpenCode**, **Cursor**, and **Antigravity / `agy`**) across all sessions, windows, and panes in real time.
 
-## Highlights
+![tmux-agents demo: real Claude Code, Codex and Antigravity sessions on three projects; the sidebar jumps to the one awaiting approval, then shows its Git changes](demo/demo.gif)
 
-- **Single static Go binary** built with Bubble Tea v2, Lip Gloss v2, Cobra, and `modernc.org/sqlite`.
-- **Fast local runtime state + `fsnotify`**: Hooks write atomic per-pane JSON state & activity rings under `$XDG_RUNTIME_DIR/tmux-agents/<server-hash>/` instead of spawning multiple `tmux set-option` calls per event, pushing instant updates to all open sidebars.
-- **All 5 coding agents first-class**:
-  - **Claude Code**: full lifecycle hooks, subagent tree + parent teardown protection, custom `CLAUDE_CONFIG_DIR` title scanning, and automatic `claude rc` / `remote-control` filtering.
-  - **Codex CLI**: hooks + read-only local daemon Unix-domain WebSocket mapping (`setup codex-daemon`), pane-title UUID matching, and daemon hook routing.
-  - **OpenCode 2.5+**: embedded TUI plugin (`//go:embed`) running per-pane so shared OpenCode servers still map cleanly to panes.
-  - **Cursor**: observation hooks, Claude-replay filtering, and **session titles from both Cursor IDE `state.vscdb` and Cursor CLI JSONL transcripts**.
-  - **Antigravity (`agy`)**: subagent filtering, MCP tool naming (`mcp__<server>__<tool>`), transcript tail response previews, and `conversation_summaries.db` titles (including Orca session containers).
-- **Rich Activity, Git, & Plan Usage inspection**:
-  - Shell commands (`Bash`, `run_command`, `shell`) are enriched with semantic effect tags (`[rm]`, `[git]`, `[net]`, `[pkg]`, `[write]`) via [`github.com/baum-ai/agentcmd`](https://github.com/baum-ai/agentcmd).
-  - Listening TCP ports per pane (`:3000, 5173`), git worktree grouping, `↑ahead ↓behind`, clickable OSC 8 `#PR` links, and desktop notifications (`notify-send` / `osascript`) with 120s cooldown & run-scoped dedup.
-  - **Plan Usage tab** across all 5 harnesses (**Claude Code**, **Codex**, **Antigravity**, **Cursor**, and **OpenCode**) with multi-account auto-discovery, shared disk caching, and configurable tab/account visibility.
+## Features
 
-## Installation
+- **Live agent overview**: track status (`Running`, `Waiting`, `Idle`, `Error`), subagents, and listening ports across every tmux pane, and jump straight to any agent with `Enter`.
+- **Activity, Git & Plan Usage panel**: inspect recent tool calls (with shell tags like `[rm]`, `[git]`, `[net]`), git status/worktrees and clickable `#PR` links, plus multi-account plan quotas across all 5 agents.
+- **Zero-bloat setup**: single static Go binary with instant file-watched updates, status/repo filtering, mouse support, and desktop notifications.
 
-### Option 1: Standalone binary (no TPM needed)
+## Install
 
-Install the binary from [GitHub Releases](https://github.com/danhper/tmux-agents/releases) or with Go:
+### Standalone
+
+Download a binary from [GitHub Releases](https://github.com/danhper/tmux-agents/releases) or install with Go:
 
 ```bash
 go install github.com/danhper/tmux-agents/cmd/tmux-agents@latest
-# or from a local checkout:
-just install
 ```
 
-Then add a single line to `~/.tmux.conf` (after any `@sidebar_*` option overrides):
+Add to `~/.tmux.conf` (after any `@sidebar_*` options):
 
 ```tmux
 run-shell 'tmux-agents init'
 ```
 
-`tmux-agents init` sets `@agent_sidebar_bin` to the running binary and loads the embedded tmux configuration. Run `tmux-agents init --print` to inspect the bundled config and customizable `@sidebar_*` options.
+### TPM
 
-### Option 2: TPM (lightweight `plugin` branch)
-
-In `~/.tmux.conf`:
+Add to `~/.tmux.conf` (auto-downloads the matching release binary; optionally pin with `set -g @tmux_agents_version 'v0.1.0'`):
 
 ```tmux
 set -g @plugin 'danhper/tmux-agents#plugin'
 ```
 
-The orphan `plugin` branch contains only `tmux-agents.tmux` (no Go source tree). On load, it uses an existing `tmux-agents` binary on `$PATH` or automatically downloads and SHA-256 verifies the matching GitHub Release binary into `~/.tmux/plugins/tmux-agents/bin/tmux-agents`, then runs `tmux-agents init`. You can optionally pin a release tag with `set -g @tmux_agents_version 'v0.1.0'`.
-
-If you rely on the TPM-downloaded binary without adding it to `$PATH`, pass `--binary` when configuring agent hooks:
-
-```bash
-~/.tmux/plugins/tmux-agents/bin/tmux-agents setup claude --install --binary ~/.tmux/plugins/tmux-agents/bin/tmux-agents
-```
-
-### Option 3: Local checkout
+### Local checkout
 
 ```bash
 just build
@@ -63,35 +44,35 @@ just build
 run-shell '/path/to/tmux-agents/tmux-agents.tmux'
 ```
 
-### Updating
+## Setup Agent Hooks
 
-When a newer GitHub release is available, the sidebar TUI shows a compact footer banner (`↑ vX.Y.Z · tmux-agents self-update`, cached for 6 hours; set `TMUX_AGENTS_NO_UPDATE_CHECK=1` to disable).
-
-```bash
-tmux-agents self-update --dry-run  # preview available update without changing files
-tmux-agents self-update            # download, verify SHA-256, and replace binary
-```
-
-## Agent Hook Setup
-
-Each agent can be configured with a single idempotent command (existing configs are preserved and backed up to `.bak`):
+Run the setup command for each agent you use (idempotent; backs up existing configs to `.bak`):
 
 ```bash
 tmux-agents setup claude --install
 tmux-agents setup codex --install
-tmux-agents setup codex-daemon
+tmux-agents setup codex-daemon      # optional: daemon session mapping
 tmux-agents setup cursor --install
 tmux-agents setup agy --install
 tmux-agents setup opencode --install
 ```
 
-For multiple Claude accounts, pass `CLAUDE_CONFIG_DIR`:
+- **Multiple Claude accounts**: `CLAUDE_CONFIG_DIR=~/.claude.personal tmux-agents setup claude --install`
+- **TPM binary not on `$PATH`**: pass `--binary ~/.tmux/plugins/tmux-agents/bin/tmux-agents` to `setup`
+- **Preview without writing**: omit `--install` (e.g. `tmux-agents setup claude`)
 
-```bash
-CLAUDE_CONFIG_DIR=~/.claude.personal tmux-agents setup claude --install
-```
+## Keybindings
 
-Run `tmux-agents setup` with no arguments to print the full JSON manifest, or `tmux-agents setup <agent>` to inspect the snippet without writing files.
+| Key | Action |
+| --- | --- |
+| `prefix + e` / `E` | Toggle sidebar in current window / all windows |
+| `j` / `k` / `↑` / `↓` | Navigate filter bar, panes, and bottom panel (`Ctrl-n`/`Ctrl-p` and mouse also work) |
+| `Enter` | Jump to selected agent pane |
+| `Tab` | Cycle status filter (`All`, `Running`, `Background`, `Waiting`, `Idle`, `Error`) |
+| `r` | Open repository filter popup |
+| `Shift-Tab` | Switch bottom tab (`Activity` / `Git` / `Usage`; `h`/`l` when focused) |
+| `R` | Force-refresh `Usage` tab |
+| `Esc` | Return focus to panes / close popup |
 
 ## Remote sessions
 
@@ -124,29 +105,24 @@ set -g @sidebar_jump_remote_panes off
 
 If the binary is missing or the command fails, the error is shown briefly in the sidebar footer.
 
-## Plan Usage & Bottom Panel Configuration
+## Configuration
 
-The bottom panel displays `Activity`, `Git`, and `Usage` tabs by default. Both which bottom tabs appear and which harnesses/accounts are tracked in `Usage` are configurable.
-
-### Tmux Options
+Set options in `~/.tmux.conf` before `tmux-agents init`. Run `tmux-agents init --print` to view all `@sidebar_*` options (width, position, keys, notifications, colors, icons).
 
 ```tmux
-# Choose which bottom panel tabs to show and their order (default: activity,git,usage)
-set -g @sidebar_bottom_tabs 'activity,git,usage'
-
-# Choose which harnesses/accounts to show in the Usage tab (default: auto-discover all)
-# Supports harness names, harness:label, inline harness:label=path, and !exclusions:
+set -g @sidebar_width '15%'
+set -g @sidebar_position 'left'                     # left | right
+set -g @sidebar_bottom_tabs 'activity,git,usage'    # tabs & order
 set -g @sidebar_usage_accounts 'claude:default,claude:personal,codex,agy,!cursor'
-
-# Polling interval in seconds (default: 120, min: 30; cached across windows)
-set -g @sidebar_usage_interval '120'
+set -g @sidebar_usage_interval '120'                # seconds (min: 30)
 ```
 
-### Multi-Account Config (`~/.config/tmux-agents/usage.toml`)
+Plan usage auto-discovers accounts across all 5 agents by default. You can inspect quotas from the CLI (`tmux-agents usage`, `--list`, `--refresh --json`).
 
-By default, `tmux-agents` auto-discovers accounts across `~/.claude*`, `~/.codex*`, `~/.cursor*` (and Cursor IDE `state.vscdb`), `~/.local/share/opencode/auth.json` (Anthropic, OpenAI, and GitHub Copilot OAuth entries), and `agy` (`agy usage --json`).
+<details>
+<summary>Custom multi-account config (<code>~/.config/tmux-agents/usage.toml</code>)</summary>
 
-For custom account labels, extra environments (e.g. multiple `agy` profiles), or disabling auto-discovery, create `~/.config/tmux-agents/usage.toml` (or set `@sidebar_usage_config`):
+Set `@sidebar_usage_config` to override the file path.
 
 ```toml
 auto_discover = true
@@ -170,33 +146,26 @@ label = "work"
 env = { HOME = "/Users/you/.agy-work" }
 ```
 
-Inspect resolved accounts or fetch current quotas from the CLI:
+</details>
+
+## Updating
+
+The sidebar footer notifies you when a new release is available (set `TMUX_AGENTS_NO_UPDATE_CHECK=1` to disable).
 
 ```bash
-tmux-agents usage --list
-tmux-agents usage
-tmux-agents usage --refresh --json
+tmux-agents self-update             # download, verify SHA-256, and replace binary
+tmux-agents self-update --dry-run   # preview without modifying files
 ```
-
-## Keybindings (Sidebar TUI)
-
-- `j` / `k` / `↑` / `↓` / `Ctrl-n` / `Ctrl-p`: navigate Filter bar ↔ Panes ↔ Bottom panel
-- `Enter`: jump tmux client/window/pane to selected agent
-- `Tab`: cycle status filter (`All`, `Running`, `Background`, `Waiting`, `Idle`, `Error`)
-- `r`: open repository filter popup
-- `Shift-Tab`: cycle bottom `Activity` / `Git` / `Usage` tabs (also `h` / `l` when bottom panel is focused)
-- `R`: force-refresh plan usage when the `Usage` tab is active
-- `Esc`: return focus to panes / close popup
-- Mouse: click filter pills, repo dropdown, pane rows, bottom tab titles, or scroll with wheel
 
 ## Development
 
 ```bash
-just check      # fmt-check, vet, test, build
-just test-race  # race detector tests
-just test-update # regenerate TUI golden snapshots
+just check        # fmt-check, vet, test, build
+just test-race    # race detector tests
+just test-update  # regenerate TUI golden snapshots
+just demo         # re-record demo/demo.gif with real agents (see demo/record.sh)
 ```
 
 ## Credits
 
-This project was originally ported from [hiroppy/tmux-agent-sidebar](https://github.com/hiroppy/tmux-agent-sidebar) and has since been extensively modified and expanded.
+Originally ported from [hiroppy/tmux-agent-sidebar](https://github.com/hiroppy/tmux-agent-sidebar) and extensively expanded.

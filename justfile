@@ -52,3 +52,7 @@ run *args:
 # Remove build artifacts
 clean:
     rm -rf bin/
+
+# Re-record the README demo GIF with real agents (needs asciinema, agg, claude, codex, agy)
+demo:
+    demo/record.sh
