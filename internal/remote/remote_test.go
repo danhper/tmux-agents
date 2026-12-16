@@ -100,7 +100,7 @@ func TestLoadMissingDir(t *testing.T) {
 
 func TestLoadRules(t *testing.T) {
 	dir := t.TempDir()
-	writeJSON(t, filepath.Join(dir, "hosts", "duvel.json"), hostDoc("duvel", true,
+	writeJSON(t, filepath.Join(dir, "hosts", "atlas.json"), hostDoc("atlas", true,
 		hp("%1", "claude", "/home/u/api", nil),
 		hp("%2", "node", "/home/u/web", nil),                                                                      // codex, listed
 		hp("%3", "zsh", "/home/u/shell", nil),                                                                     // codex back at a shell: skipped
@@ -120,23 +120,23 @@ func TestLoadRules(t *testing.T) {
 	ps := func(id string, agent state.AgentType, updated int64, cwd string) state.PaneState {
 		return state.PaneState{PaneID: id, Agent: agent, Status: state.StatusRunning, Cwd: cwd, UpdatedAt: updated, RepoName: "api"}
 	}
-	mirrorPane(t, dir, "duvel", "k1", ps("%1", state.AgentClaude, 10, "/home/u/api"),
+	mirrorPane(t, dir, "atlas", "k1", ps("%1", state.AgentClaude, 10, "/home/u/api"),
 		state.ActivityEntry{Timestamp: 1, Tool: "Read", Label: "a.go"}, state.ActivityEntry{Timestamp: 2, Tool: "Bash", Label: "ls"})
-	mirrorPane(t, dir, "duvel", "k1", ps("%2", state.AgentCodex, 10, "/home/u/web"))
-	mirrorPane(t, dir, "duvel", "k1", ps("%3", state.AgentCodex, 10, "/home/u/shell"))
-	mirrorPane(t, dir, "duvel", "k1", ps("%4", state.AgentClaude, 10, "/home/u/claude-shell"))
-	mirrorPane(t, dir, "duvel", "k1", ps("%5", state.AgentClaude, 10, "/home/u/dead"))
-	mirrorPane(t, dir, "duvel", "k1", ps("%6", state.AgentClaude, 10, "/home/u/side"))
-	mirrorPane(t, dir, "duvel", "stale", ps("%9", state.AgentClaude, 5, "/home/u/old-cwd"), state.ActivityEntry{Timestamp: 1, Tool: "Old"})
-	mirrorPane(t, dir, "duvel", "fresh", ps("%9", state.AgentClaude, 50, "/home/u/multi"), state.ActivityEntry{Timestamp: 9, Tool: "New"})
-	writeRaw(t, filepath.Join(dir, "mirror", "duvel", "tmux-agents", "k1", "panes", "bad.json"), "{{")
+	mirrorPane(t, dir, "atlas", "k1", ps("%2", state.AgentCodex, 10, "/home/u/web"))
+	mirrorPane(t, dir, "atlas", "k1", ps("%3", state.AgentCodex, 10, "/home/u/shell"))
+	mirrorPane(t, dir, "atlas", "k1", ps("%4", state.AgentClaude, 10, "/home/u/claude-shell"))
+	mirrorPane(t, dir, "atlas", "k1", ps("%5", state.AgentClaude, 10, "/home/u/dead"))
+	mirrorPane(t, dir, "atlas", "k1", ps("%6", state.AgentClaude, 10, "/home/u/side"))
+	mirrorPane(t, dir, "atlas", "stale", ps("%9", state.AgentClaude, 5, "/home/u/old-cwd"), state.ActivityEntry{Timestamp: 1, Tool: "Old"})
+	mirrorPane(t, dir, "atlas", "fresh", ps("%9", state.AgentClaude, 50, "/home/u/multi"), state.ActivityEntry{Timestamp: 9, Tool: "New"})
+	writeRaw(t, filepath.Join(dir, "mirror", "atlas", "tmux-agents", "k1", "panes", "bad.json"), "{{")
 	mirrorPane(t, dir, "gone", "k1", ps("%1", state.AgentClaude, 10, "/home/u/old"))
 
 	panes, hosts, err := Load(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hosts) != 2 || hosts[0].Name != "duvel" || !hosts[0].Connected || hosts[1].Name != "gone" || hosts[1].Connected || hosts[1].Error == "" {
+	if len(hosts) != 2 || hosts[0].Name != "atlas" || !hosts[0].Connected || hosts[1].Name != "gone" || hosts[1].Connected || hosts[1].Error == "" {
 		t.Fatalf("hosts: %+v", hosts)
 	}
 	if !hosts[1].LastSeen.Equal(time.Unix(1797340000, 0)) {
@@ -146,7 +146,7 @@ func TestLoadRules(t *testing.T) {
 	for _, p := range panes {
 		got[p.Host.Name+p.PaneID] = p
 	}
-	for _, want := range []string{"duvel%1", "duvel%2", "duvel%4", "duvel%9", "gone%1"} {
+	for _, want := range []string{"atlas%1", "atlas%2", "atlas%4", "atlas%9", "gone%1"} {
 		if _, ok := got[want]; !ok {
 			t.Errorf("missing %s; have %v", want, keys(got))
 		}
@@ -154,11 +154,11 @@ func TestLoadRules(t *testing.T) {
 	if len(got) != 5 {
 		t.Errorf("unexpected panes: %v", keys(got))
 	}
-	p1 := got["duvel%1"]
-	if p1.Target() != "duvel:%1" || p1.SessionName != "main" || p1.WindowName != "api" || p1.Cwd != "/home/u/api" || len(p1.Activity) != 2 || p1.State.RepoName != "api" {
+	p1 := got["atlas%1"]
+	if p1.Target() != "atlas:%1" || p1.SessionName != "main" || p1.WindowName != "api" || p1.Cwd != "/home/u/api" || len(p1.Activity) != 2 || p1.State.RepoName != "api" {
 		t.Errorf("pane %%1: %+v", p1)
 	}
-	p9 := got["duvel%9"]
+	p9 := got["atlas%9"]
 	if p9.Cwd != "/home/u/multi" || len(p9.Activity) != 1 || p9.Activity[0].Tool != "New" {
 		t.Errorf("newest server key not used: %+v", p9)
 	}
@@ -187,13 +187,13 @@ func TestOpenRunsBinaryAndReportsFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := Open(t.Context(), okBin, "duvel:%12"); err != nil {
+	if err := Open(t.Context(), okBin, "atlas:%12"); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(log); string(got) != "open duvel:%12\n" {
+	if got, _ := os.ReadFile(log); string(got) != "open atlas:%12\n" {
 		t.Fatalf("args: %q", got)
 	}
-	if err := Open(t.Context(), badBin, "duvel:%12"); err == nil || !strings.Contains(err.Error(), "no such host") {
+	if err := Open(t.Context(), badBin, "atlas:%12"); err == nil || !strings.Contains(err.Error(), "no such host") {
 		t.Fatalf("expected stderr in error, got %v", err)
 	}
 	if err := Open(t.Context(), filepath.Join(dir, "missing"), "x:%1"); !errors.Is(err, ErrBinaryNotFound) {

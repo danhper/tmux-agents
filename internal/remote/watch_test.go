@@ -43,20 +43,20 @@ func TestWatchDirectoriesAppearLater(t *testing.T) {
 	}
 
 	// The runtime directory and a host file appear later.
-	writeJSON(t, filepath.Join(dir, "hosts", "duvel.json"), hostDoc("duvel", true))
+	writeJSON(t, filepath.Join(dir, "hosts", "atlas.json"), hostDoc("atlas", true))
 	waitEvent(t, w, "runtime dir created")
 	drain(w)
 
 	// Changes to the hosts directory are now seen.
-	writeJSON(t, filepath.Join(dir, "hosts", "duvel.json"), hostDoc("duvel", false))
+	writeJSON(t, filepath.Join(dir, "hosts", "atlas.json"), hostDoc("atlas", false))
 	waitEvent(t, w, "host file rewritten")
 	drain(w)
 
 	// So is the mirror tree, including directories created after the watcher started.
-	writeRaw(t, filepath.Join(dir, "mirror", "duvel", "tmux-agents", "k1", "panes", "_1.json"), "{}")
+	writeRaw(t, filepath.Join(dir, "mirror", "atlas", "tmux-agents", "k1", "panes", "_1.json"), "{}")
 	waitEvent(t, w, "mirror tree created")
 	drain(w)
-	writeRaw(t, filepath.Join(dir, "mirror", "duvel", "tmux-agents", "k1", "panes", "_1.json"), `{"pane_id":"%1"}`)
+	writeRaw(t, filepath.Join(dir, "mirror", "atlas", "tmux-agents", "k1", "panes", "_1.json"), `{"pane_id":"%1"}`)
 	waitEvent(t, w, "mirror file rewritten")
 }
 

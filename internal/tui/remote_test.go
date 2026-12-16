@@ -70,7 +70,7 @@ func writeTelepaneHost(t *testing.T, dir, host string, connected bool, panes ...
 
 func standardTelepaneDir(t *testing.T) string {
 	dir := t.TempDir()
-	writeTelepaneHost(t, dir, "duvel", true,
+	writeTelepaneHost(t, dir, "atlas", true,
 		tpPane{id: "%12", cmd: "claude", ps: state.PaneState{
 			Agent: state.AgentClaude, Status: state.StatusRunning, Cwd: "/home/u/src/api",
 			RepoKey: "/home/u/src/api", RepoName: "api", Branch: "feat/remote",
@@ -137,7 +137,7 @@ func TestGoldenRemoteRows(t *testing.T) {
 	goldentest.AssertText(t, "sidebar_remote_rows", ansi.Strip(out))
 
 	// Offline rows are dimmed; online remote rows are not.
-	offline, online := m.renderPaneRow(m.paneByHost("oldbox"), 40, false), m.renderPaneRow(m.paneByHost("duvel"), 40, false)
+	offline, online := m.renderPaneRow(m.paneByHost("oldbox"), 40, false), m.renderPaneRow(m.paneByHost("atlas"), 40, false)
 	if !strings.Contains(strings.Join(offline, "\n"), "\x1b[2m") {
 		t.Fatalf("offline row not dimmed: %q", offline)
 	}
@@ -169,7 +169,7 @@ func TestRemoteGroupingJoinsByRepoNameAndLocalFirst(t *testing.T) {
 	if strings.Join(names, ",") != "api,docs,web" {
 		t.Fatalf("groups: %v", names)
 	}
-	if len(api.Panes) != 2 || api.Panes[0].IsRemote() || !api.Panes[1].IsRemote() || api.Panes[1].Host != "duvel" || api.Panes[1].Branch != "feat/remote" {
+	if len(api.Panes) != 2 || api.Panes[0].IsRemote() || !api.Panes[1].IsRemote() || api.Panes[1].Host != "atlas" || api.Panes[1].Branch != "feat/remote" {
 		t.Fatalf("api group: %+v", api.Panes)
 	}
 	// Fallback repo name is the base name of the cwd when the hook recorded none.
@@ -197,7 +197,7 @@ func TestRemoteCountsAndRepoFilter(t *testing.T) {
 
 func TestRemotePaneIDsDoNotCollideWithLocal(t *testing.T) {
 	dir := t.TempDir()
-	writeTelepaneHost(t, dir, "duvel", true, tpPane{id: "%1", cmd: "claude", ps: state.PaneState{
+	writeTelepaneHost(t, dir, "atlas", true, tpPane{id: "%1", cmd: "claude", ps: state.PaneState{
 		Agent: state.AgentClaude, Status: state.StatusIdle, Cwd: "/home/u/api", RepoName: "api"}})
 	m := remoteTestModel(t, dir)
 	loadRemote(t, m)
@@ -257,10 +257,10 @@ func TestEnterOnRemoteRowRunsTelepane(t *testing.T) {
 	var calls []openCall
 	m.OpenRemote = openRecorder(&calls, nil)
 
-	selectRemote(m, "duvel")
+	selectRemote(m, "atlas")
 	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	runCmd(m, cmd)
-	if len(calls) != 1 || calls[0].bin != "/opt/bin/telepane" || calls[0].target != "duvel:%12" {
+	if len(calls) != 1 || calls[0].bin != "/opt/bin/telepane" || calls[0].target != "atlas:%12" {
 		t.Fatalf("calls: %+v", calls)
 	}
 	for _, c := range runner.calls {
@@ -289,7 +289,7 @@ func TestEnterOnRemoteRowRunsTelepane(t *testing.T) {
 func TestRemoteOpenFailureShowsNoticeAndClearsIt(t *testing.T) {
 	m := remoteTestModel(t, standardTelepaneDir(t))
 	loadRemote(t, m)
-	selectRemote(m, "duvel")
+	selectRemote(m, "atlas")
 	var calls []openCall
 	m.OpenRemote = openRecorder(&calls, errors.New("telepane: host unreachable"))
 	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -317,21 +317,21 @@ func TestRemoteOpenFailureShowsNoticeAndClearsIt(t *testing.T) {
 
 func TestActiveRemoteRowFromTelepaneTarget(t *testing.T) {
 	sep := "\x1f"
-	// The sidebar (%20) lives in window @7, which telepane opened for duvel:%12.
+	// The sidebar (%20) lives in window @7, which telepane opened for atlas:%12.
 	rows := []string{
-		strings.Join([]string{"main", "@7", "duvel", "1", "%19", "1", "3001", "telepane", "/home/d", "", "0", "", "", "1", "duvel:%12"}, sep),
-		strings.Join([]string{"main", "@7", "duvel", "1", "%20", "0", "3002", "tmux-agents", "/home/d", "", "0", "sidebar", "3002", "1", "duvel:%12"}, sep),
+		strings.Join([]string{"main", "@7", "atlas", "1", "%19", "1", "3001", "telepane", "/home/d", "", "0", "", "", "1", "atlas:%12"}, sep),
+		strings.Join([]string{"main", "@7", "atlas", "1", "%20", "0", "3002", "tmux-agents", "/home/d", "", "0", "sidebar", "3002", "1", "atlas:%12"}, sep),
 	}
 	m := remoteTestModel(t, standardTelepaneDir(t), rows...)
 	m.SelfPaneID = "%20"
 	loadRemote(t, m)
 
 	p, ok := m.selectedPane()
-	if !ok || p.Host != "duvel" || p.PaneID != "%12" || !p.Active {
-		t.Fatalf("expected active remote duvel:%%12 selected, got %+v ok=%v", p, ok)
+	if !ok || p.Host != "atlas" || p.PaneID != "%12" || !p.Active {
+		t.Fatalf("expected active remote atlas:%%12 selected, got %+v ok=%v", p, ok)
 	}
 	for _, other := range m.flatFilteredPanes() {
-		if other.Key() != "duvel:%12" && other.Active {
+		if other.Key() != "atlas:%12" && other.Active {
 			t.Fatalf("unexpected active row %+v", other)
 		}
 	}
@@ -342,10 +342,10 @@ func TestActiveRemoteRowFromTelepaneTarget(t *testing.T) {
 
 func TestListPanesParsesTelepaneTarget(t *testing.T) {
 	sep := "\x1f"
-	out := strings.Join([]string{"s", "@1", "w", "1", "%1", "1", "11", "zsh", "/p", "", "0", "", "", "1", "duvel:%12"}, sep) + "\n" +
+	out := strings.Join([]string{"s", "@1", "w", "1", "%1", "1", "11", "zsh", "/p", "", "0", "", "", "1", "atlas:%12"}, sep) + "\n" +
 		strings.Join([]string{"s", "@2", "w", "0", "%2", "1", "12", "zsh", "/p", "", "0", "", "", "1"}, sep) // older 14-field row
 	panes, err := (&tmux.Client{Runner: fakeTmuxRunner{listPanesOut: out}}).ListPanes(context.Background())
-	if err != nil || len(panes) != 2 || panes[0].TelepaneTarget != "duvel:%12" || panes[1].TelepaneTarget != "" {
+	if err != nil || len(panes) != 2 || panes[0].TelepaneTarget != "atlas:%12" || panes[1].TelepaneTarget != "" {
 		t.Fatalf("panes=%+v err=%v", panes, err)
 	}
 }
@@ -353,7 +353,7 @@ func TestListPanesParsesTelepaneTarget(t *testing.T) {
 func TestRemoteBottomPanel(t *testing.T) {
 	m := remoteTestModel(t, standardTelepaneDir(t))
 	loadRemote(t, m)
-	selectRemote(m, "duvel")
+	selectRemote(m, "atlas")
 	if m.ActiveTab() != TabActivity {
 		t.Fatalf("remote row default tab = %v", m.ActiveTab())
 	}
@@ -364,7 +364,7 @@ func TestRemoteBottomPanel(t *testing.T) {
 	if cmd := m.cmdPollGit(); cmd != nil {
 		t.Fatal("remote rows must not poll local git")
 	}
-	if out := ansi.Strip(m.RenderString()); !strings.Contains(out, "remote session on duvel") {
+	if out := ansi.Strip(m.RenderString()); !strings.Contains(out, "remote session on atlas") {
 		t.Fatalf("git note missing:\n%s", out)
 	}
 }
@@ -411,7 +411,7 @@ func TestEnsureRemoteStartsWatcherAndReloads(t *testing.T) {
 		t.Fatal("watcher must start only once")
 	}
 	// A change under the directory surfaces on the watcher channel.
-	writeTelepaneHost(t, dir, "duvel", false)
+	writeTelepaneHost(t, dir, "atlas", false)
 	<-m.remoteWatcher.Events()
 	_, cmd := m.Update(remoteChangedMsg{})
 	if cmd == nil {
@@ -436,7 +436,7 @@ func TestJumpListsRemoteSessions(t *testing.T) {
 	jm := NewJumpModel(all, nil)
 	jm.Width, jm.Height = 80, 18
 	out := ansi.Strip(jm.RenderString())
-	if !strings.Contains(out, "duvel") || !strings.Contains(out, "oldbox (offline)") {
+	if !strings.Contains(out, "atlas") || !strings.Contains(out, "oldbox (offline)") {
 		t.Fatalf("host labels missing:\n%s", out)
 	}
 	// Host names are searchable, and Enter yields a remote target.

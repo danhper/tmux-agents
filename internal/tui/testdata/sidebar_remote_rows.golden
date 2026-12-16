@@ -4,7 +4,7 @@ api
 ┃ ○ claude                              
     ▷ Fixed it.                         
   ● claude                          1m5s
-    feat/remote                    duvel
+    feat/remote                    atlas
     Add pagination to the list endpoint 
 docs                                    
   ○ claude                              
@@ -12,7 +12,7 @@ docs
     ▷ Done.                             
 web                                     
   ◐ codex                               
-    main                           duvel
+    main                           atlas
     Approval needed                     
                                         
                                         

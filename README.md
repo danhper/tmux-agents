@@ -95,7 +95,7 @@ Run `tmux-agents setup` with no arguments to print the full JSON manifest, or `t
 
 ## Remote sessions
 
-The sidebar can also list agent sessions running on your **other machines**, marked with a muted host label (`duvel`, or `duvel (offline)` and dimmed when the host is unreachable). Remote sessions join the local group of the same repository name, and local rows come first. Press Enter (or click) on one to open it in a local tmux window; the window of an opened session marks its row as active. The Activity tab works for remote rows, the Git tab only shows a "remote session on <host>" note, and the `/` jump popup lists them too.
+The sidebar can also list agent sessions running on your **other machines**, marked with a muted host label (`atlas`, or `atlas (offline)` and dimmed when the host is unreachable). Remote sessions join the local group of the same repository name, and local rows come first. Press Enter (or click) on one to open it in a local tmux window; the window of an opened session marks its row as active. The Activity tab works for remote rows, the Git tab only shows a "remote session on <host>" note, and the `/` jump popup lists them too.
 
 The cross-machine plumbing is [`telepane`](https://github.com/danhper/telepane): tmux-agents only reads the files it maintains and runs `telepane open <host>:<pane>`. On **every machine** (including the one running the sidebar), run telepane and tell it to share tmux-agents state with its peers:
 
