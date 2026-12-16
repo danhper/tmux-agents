@@ -619,6 +619,9 @@ func updateMeta(p *state.PaneState, ev *adapter.AgentEvent, resolvedCwd, claudeC
 		p.PermissionMode = ev.PermissionMode
 	}
 	if ev.SessionID != "" {
+		if p.SessionID != ev.SessionID {
+			p.SessionTitle = "" // the stored title belongs to the session that was here
+		}
 		p.SessionID = ev.SessionID
 	}
 	if ev.TranscriptPath != "" {

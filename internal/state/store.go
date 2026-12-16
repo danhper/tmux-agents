@@ -240,6 +240,35 @@ func (s *Store) UpdatePane(paneID string, fn func(*PaneState)) (*PaneState, erro
 	return out, nil
 }
 
+// SetSessionTitle records title as the title of the session sessionID in paneID.
+// The sidebar finds titles in the agent's own files; storing them in the pane's
+// state lets other machines, which get this state but not those files, show them.
+// Whoever changes a pane's SessionID clears the title.
+//
+// It writes only when the pane has state for that very session and the stored
+// title differs, and reports whether it wrote. Several sidebars find the same
+// titles at the same time: all but the first leave the file alone.
+func (s *Store) SetSessionTitle(paneID, sessionID, title string) (bool, error) {
+	if paneID == "" || sessionID == "" {
+		return false, nil
+	}
+	wrote := false
+	err := withFileLock(s.paneLockPath(paneID), func() error {
+		ps, err := s.ReadPane(paneID)
+		if err != nil || ps == nil || ps.SessionID != sessionID || ps.SessionTitle == title {
+			return nil
+		}
+		ps.SessionTitle = title
+		ps.UpdatedAt = time.Now().Unix()
+		if err := s.writePaneUnlocked(ps); err != nil {
+			return err
+		}
+		wrote = true
+		return nil
+	})
+	return wrote, err
+}
+
 // DeletePane removes both the pane state file and its activity log.
 func (s *Store) DeletePane(paneID string) error {
 	_, err := s.DeletePaneIf(paneID, nil)

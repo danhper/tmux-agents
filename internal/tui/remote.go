@@ -81,6 +81,8 @@ func remoteItem(rp remote.Pane, active bool) PaneItem {
 		State:       ps,
 		Activity:    rp.Activity,
 		Tasks:       state.ExtractTaskProgress(rp.Activity),
+		// The other machine's sidebar stored the title; this one cannot find it.
+		SessionTitle: cleanTitle(ps.SessionTitle),
 	}
 }
 

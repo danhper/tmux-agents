@@ -614,7 +614,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sessionsResultMsg:
 		m.sessionTitles = msg.titles
 		m.applySessionTitles()
-		return m, nil
+		return m, m.cmdStoreSessionTitles()
 
 	case tickCodexMsg:
 		return m, tea.Batch(
@@ -1442,6 +1442,55 @@ func (m *Model) applySessionTitles() {
 	}
 }
 
+// maxStoredTitle bounds a stored session title, in characters.
+const maxStoredTitle = 200
+
+// cleanTitle makes a session title safe to store and to show: one line, no control
+// characters, bounded. Titles of other machines come from files this one did not write.
+func cleanTitle(s string) string {
+	s = sessions.SanitizeTitle(s)
+	if r := []rune(s); len(r) > maxStoredTitle {
+		s = strings.TrimSpace(string(r[:maxStoredTitle]))
+	}
+	return s
+}
+
+type storedTitle struct{ paneID, sessionID, title string }
+
+// pendingTitles lists this machine's panes whose title differs from the one in their
+// state file.
+func (m *Model) pendingTitles() []storedTitle {
+	var out []storedTitle
+	for _, g := range m.Groups {
+		for _, p := range g.Panes {
+			if p.IsRemote() || p.State.SessionID == "" {
+				continue
+			}
+			if t := cleanTitle(p.SessionTitle); t != "" && t != p.State.SessionTitle {
+				out = append(out, storedTitle{p.PaneID, p.State.SessionID, t})
+			}
+		}
+	}
+	return out
+}
+
+// cmdStoreSessionTitles writes the titles found by the last scan into the panes' state
+// files, which is where other machines read them (telepane mirrors those files). The
+// store's watcher reports the change, so there is no result message.
+func (m *Model) cmdStoreSessionTitles() tea.Cmd {
+	store := m.Store
+	pending := m.pendingTitles()
+	if store == nil || len(pending) == 0 {
+		return nil
+	}
+	return func() tea.Msg {
+		for _, t := range pending {
+			_, _ = store.SetSessionTitle(t.paneID, t.sessionID, t.title)
+		}
+		return nil
+	}
+}
+
 func (m *Model) persistFilterOptions() {
 	if m.Tmux == nil {
 		return
@@ -1618,6 +1667,7 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 					if updated, err := store.UpdatePane(lp.PaneID, func(p *state.PaneState) {
 						if p.SessionID != "" && p.SessionID != th.ID {
 							// Thread switched in this pane: reset transient fields & activity.
+							p.SessionTitle = ""
 							p.Prompt = ""
 							p.PromptSource = ""
 							p.LatestResponse = ""

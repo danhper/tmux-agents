@@ -474,3 +474,48 @@ func TestOpenCodeWaitingClearedByActivityLog(t *testing.T) {
 		t.Fatalf("expected waiting state cleared after opencode tool completion, got %+v", ps)
 	}
 }
+
+func TestNewSessionInAPaneDropsTheStoredTitle(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(ev, body string) {
+		t.Helper()
+		var out bytes.Buffer
+		err := Run(context.Background(), Env{
+			Store:  store,
+			Getenv: func(k string) string { return map[string]string{"TMUX_PANE": "%5"}[k] },
+			Now:    func() time.Time { return time.Unix(2000, 0) },
+			Stdin:  strings.NewReader(body),
+			Stdout: &out,
+		}, "claude", ev)
+		if err != nil {
+			t.Fatalf("Run(%s): %v", ev, err)
+		}
+	}
+	title := func() string {
+		t.Helper()
+		ps, err := store.ReadPane("%5")
+		if err != nil || ps == nil {
+			t.Fatalf("no state: %v", err)
+		}
+		return ps.SessionTitle
+	}
+
+	run("user-prompt-submit", `{"cwd":"/repo","session_id":"s1","prompt":"fix the login page"}`)
+	if wrote, err := store.SetSessionTitle("%5", "s1", "Fix the login page"); err != nil || !wrote {
+		t.Fatalf("storing the title: wrote=%v err=%v", wrote, err)
+	}
+	// Later events of the same session keep it.
+	run("stop", `{"cwd":"/repo","session_id":"s1"}`)
+	run("user-prompt-submit", `{"cwd":"/repo","session_id":"s1","prompt":"and the footer"}`)
+	if got := title(); got != "Fix the login page" {
+		t.Fatalf("title after more events of the same session: %q", got)
+	}
+	// Another session in the same pane must not inherit it.
+	run("user-prompt-submit", `{"cwd":"/repo","session_id":"s2","prompt":"something else"}`)
+	if got := title(); got != "" {
+		t.Fatalf("title after a new session started in the pane: %q", got)
+	}
+}

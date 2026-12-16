@@ -169,6 +169,7 @@ type PaneState struct {
 	PromptSource          string                  `json:"prompt_source,omitempty"` // "user" or "response"
 	LatestResponse        string                  `json:"latest_response,omitempty"`
 	SessionID             string                  `json:"session_id,omitempty"`
+	SessionTitle          string                  `json:"session_title,omitempty"` // of SessionID; see Store.SetSessionTitle
 	TranscriptPath        string                  `json:"transcript_path,omitempty"`
 	CodexDaemon           bool                    `json:"codex_daemon,omitempty"`
 	StartedAt             int64                   `json:"started_at,omitempty"`

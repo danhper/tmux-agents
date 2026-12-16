@@ -258,3 +258,53 @@ func TestStoreDeletePaneIfAndPruneDeadPanes(t *testing.T) {
 		t.Fatalf("expected dead pane lock pruned, stat err=%v", err)
 	}
 }
+
+func TestSetSessionTitle(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A pane with no state gets none because of a title.
+	if wrote, err := store.SetSessionTitle("%1", "s1", "Fix the login page"); err != nil || wrote {
+		t.Fatalf("no state: wrote=%v err=%v", wrote, err)
+	}
+	if ps, _ := store.ReadPane("%1"); ps != nil {
+		t.Fatalf("a state file was created: %+v", ps)
+	}
+
+	if err := store.WritePane(&PaneState{PaneID: "%1", Agent: AgentClaude, SessionID: "s1", Prompt: "fix it", UpdatedAt: 5}); err != nil {
+		t.Fatal(err)
+	}
+	// A title found for another session is not this pane's.
+	if wrote, _ := store.SetSessionTitle("%1", "s0", "Old session"); wrote {
+		t.Fatal("the title of another session was stored")
+	}
+	if wrote, err := store.SetSessionTitle("%1", "s1", "Fix the login page"); err != nil || !wrote {
+		t.Fatalf("first title: wrote=%v err=%v", wrote, err)
+	}
+	ps, _ := store.ReadPane("%1")
+	if ps.SessionTitle != "Fix the login page" || ps.Prompt != "fix it" || ps.UpdatedAt <= 5 {
+		t.Fatalf("after the first title: %+v", ps)
+	}
+
+	// The same title again leaves the file alone, so that many sidebars finding
+	// the same title do not rewrite it in turn.
+	before, err := os.Stat(store.panePath("%1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrote, _ := store.SetSessionTitle("%1", "s1", "Fix the login page"); wrote {
+		t.Fatal("an unchanged title was written again")
+	}
+	after, _ := os.Stat(store.panePath("%1"))
+	if !os.SameFile(before, after) {
+		t.Fatal("the state file was replaced for an unchanged title")
+	}
+
+	if wrote, _ := store.SetSessionTitle("%1", "s1", "Login page redesign"); !wrote {
+		t.Fatal("a renamed session was not stored")
+	}
+	if ps, _ := store.ReadPane("%1"); ps.SessionTitle != "Login page redesign" {
+		t.Fatalf("after the rename: %+v", ps)
+	}
+}

@@ -97,6 +97,8 @@ Run `tmux-agents setup` with no arguments to print the full JSON manifest, or `t
 
 The sidebar can also list agent sessions running on your **other machines**, marked with a muted host label (`atlas`, or `atlas (offline)` and dimmed when the host is unreachable). Remote sessions join the local group of the same repository name, and local rows come first. Press Enter (or click) on one to open it in a local tmux window; the window of an opened session marks its row as active. The Activity tab works for remote rows, and the Git tab only shows a "remote session on <host>" note.
 
+A remote row carries the session's title, like a local one, once the sidebar on the machine that runs the session has stored it. Titles come from the agent's own files, which only that machine can read, so its sidebar writes each title it finds into the pane's state (`session_title`), about ten seconds after it appears or changes. That needs this version of tmux-agents on that machine and a sidebar open there; without them the row is named after the agent, as before.
+
 The `/` jump popup lists the remote sessions too, and after this machine's own panes it lists the other machines' panes that run no agent: shells and any other program. Choosing one opens it the same way. Sidebar panes, panes of unreachable machines and telepane's own viewer windows are left out.
 
 For a pane that has no prompt or response to preview, the popup shows the last lines of its screen under the working directory, so that identical rows (three shells called `fish`) can be told apart. For another machine's pane this needs a `telepane` that knows `telepane capture`; with an older one the preview stays as it was.

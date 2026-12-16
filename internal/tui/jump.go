@@ -239,7 +239,10 @@ func LoadRemoteJumpItems(panes []remote.Pane) []JumpItem {
 	items := make([]JumpItem, 0, len(panes))
 	for _, rp := range panes {
 		it := remoteItem(rp, false)
-		title := it.State.Agent.Label()
+		title := it.SessionTitle
+		if title == "" {
+			title = it.State.Agent.Label()
+		}
 		items = append(items, JumpItem{
 			Host:           it.Host,
 			HostOffline:    it.HostOffline,
