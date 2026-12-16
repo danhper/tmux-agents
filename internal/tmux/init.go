@@ -49,5 +49,26 @@ func (c *Client) Init(ctx context.Context, binaryPath string) error {
 	if _, err := c.Runner.Run(ctx, "source-file", tmpPath); err != nil {
 		return fmt.Errorf("source embedded tmux config: %w", err)
 	}
+	c.bindDragEnd(ctx)
 	return nil
+}
+
+// dragEndKey ends a mouse drag of a pane border: tmux sends it when the button
+// is released over a border.
+const dragEndKey = "MouseDragEnd1Border"
+
+// dragEndCommand clears the drag mark set by the after-resize-pane hook and
+// applies the width the sidebar was dragged to to every sidebar.
+const dragEndCommand = `if -F '#{` + OptSidebarDragging + `}' { set -gu ` + OptSidebarDragging +
+	` ; run-shell -b '"#{` + OptSidebarBin + `}" sync-width' }`
+
+// bindDragEnd binds dragEndKey unless the user already bound it to something
+// else (it is unbound by default). Without it, a drag still ends at the next
+// click via the after-select-pane hook.
+func (c *Client) bindDragEnd(ctx context.Context) {
+	if existing, err := c.Runner.Run(ctx, "list-keys", "-T", "root", dragEndKey); err == nil &&
+		strings.TrimSpace(existing) != "" && !strings.Contains(existing, OptSidebarDragging) {
+		return
+	}
+	_, _ = c.Runner.Run(ctx, "bind-key", "-n", dragEndKey, dragEndCommand)
 }

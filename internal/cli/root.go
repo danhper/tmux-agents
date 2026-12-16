@@ -87,6 +87,7 @@ func NewRootCmd(streams IO) *cobra.Command {
 		newToggleCmd(streams),
 		newToggleAllCmd(streams),
 		newAutoCloseCmd(),
+		newSyncWidthCmd(),
 		newSetStatusCmd(streams),
 		newJumpCmd(streams),
 		newUsageCmd(streams),
@@ -321,6 +322,24 @@ func newAutoCloseCmd() *cobra.Command {
 			return tmux.NewClient().AutoClose(cmd.Context(), args[0])
 		},
 	}
+}
+
+func newSyncWidthCmd() *cobra.Command {
+	var exclude string
+	cmd := &cobra.Command{
+		Use:   "sync-width [window_id]",
+		Short: "Restore sidebar panes to their fixed width (called from tmux hooks)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			windowID := ""
+			if len(args) == 1 {
+				windowID = args[0]
+			}
+			return tmux.NewClient().SyncWidth(cmd.Context(), windowID, exclude)
+		},
+	}
+	cmd.Flags().StringVar(&exclude, "exclude", "", "Window id to leave untouched")
+	return cmd
 }
 
 func newSetStatusCmd(streams IO) *cobra.Command {
