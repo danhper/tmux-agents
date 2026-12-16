@@ -121,6 +121,17 @@ func parseBottomTabs(raw string) []BottomTab {
 	return out
 }
 
+func parseBoolOption(raw string, defaultVal bool) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "true", "1", "yes":
+		return true
+	case "off", "false", "0", "no":
+		return false
+	default:
+		return defaultVal
+	}
+}
+
 // PopupMode tracks any active modal/dropdown overlay.
 type PopupMode int
 
@@ -231,10 +242,11 @@ type Model struct {
 	// OpenRemote opens a remote pane through telepane (default: remote.Open).
 	OpenRemote OpenRemoteFunc
 
-	Width        int
-	Height       int
-	BottomHeight int
-	BottomTabs   []BottomTab
+	Width               int
+	Height              int
+	BottomHeight        int
+	BottomTabs          []BottomTab
+	ShowPermissionBadge bool
 
 	Groups        []RepoGroup
 	StatusFilter  StatusFilter
@@ -305,31 +317,32 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 		usagePoller = usage.NewPoller(usageCfg.RefreshInterval, version)
 	}
 	m := &Model{
-		Store:         store,
-		Tmux:          tc,
-		Git:           gitinfo.NewPoller(),
-		Sessions:      sessions.NewScanner(),
-		Usage:         usagePoller,
-		UsageConfig:   usageCfg,
-		usageOpts:     opts,
-		Theme:         theme.ColorsFromOptions(opts),
-		Icons:         theme.IconsFromOptions(opts),
-		Version:       version,
-		SelfPaneID:    selfPaneID,
-		Now:           time.Now,
-		Width:         32,
-		Height:        30,
-		BottomHeight:  bottomH,
-		BottomTabs:    bottomTabs,
-		StatusFilter:  parseStatusFilter(opts[tmux.OptSidebarFilter]),
-		RepoFilter:    strings.TrimSpace(opts[tmux.OptSidebarRepoFilter]),
-		Focus:         FocusPanes,
-		SelectedIdx:   -1,
-		tabByPane:     map[string]BottomTab{},
-		gitByDir:      map[string]gitinfo.Status{},
-		sessionTitles: map[string]string{},
-		codexThreads:  map[string]codexdaemon.Thread{},
-		RemoteDir:     remote.Dir(os.Getenv),
+		Store:               store,
+		Tmux:                tc,
+		Git:                 gitinfo.NewPoller(),
+		Sessions:            sessions.NewScanner(),
+		Usage:               usagePoller,
+		UsageConfig:         usageCfg,
+		usageOpts:           opts,
+		Theme:               theme.ColorsFromOptions(opts),
+		Icons:               theme.IconsFromOptions(opts),
+		Version:             version,
+		SelfPaneID:          selfPaneID,
+		Now:                 time.Now,
+		Width:               32,
+		Height:              30,
+		BottomHeight:        bottomH,
+		BottomTabs:          bottomTabs,
+		ShowPermissionBadge: parseBoolOption(opts[tmux.OptSidebarPermissionBadge], false),
+		StatusFilter:        parseStatusFilter(opts[tmux.OptSidebarFilter]),
+		RepoFilter:          strings.TrimSpace(opts[tmux.OptSidebarRepoFilter]),
+		Focus:               FocusPanes,
+		SelectedIdx:         -1,
+		tabByPane:           map[string]BottomTab{},
+		gitByDir:            map[string]gitinfo.Status{},
+		sessionTitles:       map[string]string{},
+		codexThreads:        map[string]codexdaemon.Thread{},
+		RemoteDir:           remote.Dir(os.Getenv),
 	}
 	if store != nil {
 		if w, err := state.Watch(store); err == nil {
