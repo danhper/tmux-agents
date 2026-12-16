@@ -107,7 +107,7 @@ If the binary is missing or the command fails, the error is shown briefly in the
 
 ## Configuration
 
-Set options in `~/.tmux.conf` before `tmux-agents init`. Run `tmux-agents init --print` to view all `@sidebar_*` options (width, position, keys, notifications, colors, icons).
+Set options in `~/.tmux.conf` before `tmux-agents init`. Run `tmux-agents init --print` to view all `@sidebar_*` options (width, position, keys, permission badges, notifications, colors, icons).
 
 ```tmux
 set -g @sidebar_width '15%'
