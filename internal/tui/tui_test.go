@@ -276,33 +276,36 @@ func TestSelectionFollowsActiveTmuxPaneUnlessSidebarFocused(t *testing.T) {
 }
 
 func TestSelectedPaneRowContinuousBackground(t *testing.T) {
-	m := makeTestModel(32, 12, nil)
-	lines := m.renderPaneRow(PaneItem{
-		PaneID:       "%1",
-		Active:       true,
-		SessionTitle: "Test",
-		State: state.PaneState{
-			Agent:          state.AgentClaude,
-			Status:         state.StatusRunning,
-			PermissionMode: state.PermAuto,
-			StartedAt:      1700000000,
-		},
-	}, 32, true)
-	if len(lines) == 0 {
-		t.Fatal("expected at least one rendered line")
-	}
-	line1 := lines[0]
-	if !strings.HasPrefix(line1, "\x1b[") {
-		t.Fatalf("expected line1 prefix to be styled, got %q", line1)
-	}
-	// Every reset (\x1b[m) before the end of the line must immediately open another SGR sequence,
-	// leaving no unstyled spaces (cutouts) in the selection background.
-	trimmed := strings.TrimSuffix(line1, "\x1b[m")
-	if strings.Contains(trimmed, "\x1b[m ") {
-		t.Fatalf("found unstyled space cutout in selected row line1: %q", line1)
-	}
-	if !strings.Contains(line1, "48;5;236") {
-		t.Fatalf("expected default SelectionBg (236) in line1, got %q", line1)
+	for _, showBadge := range []bool{false, true} {
+		m := makeTestModel(32, 12, nil)
+		m.ShowPermissionBadge = showBadge
+		lines := m.renderPaneRow(PaneItem{
+			PaneID:       "%1",
+			Active:       true,
+			SessionTitle: "Test",
+			State: state.PaneState{
+				Agent:          state.AgentClaude,
+				Status:         state.StatusRunning,
+				PermissionMode: state.PermAuto,
+				StartedAt:      1700000000,
+			},
+		}, 32, true)
+		if len(lines) == 0 {
+			t.Fatal("expected at least one rendered line")
+		}
+		line1 := lines[0]
+		if !strings.HasPrefix(line1, "\x1b[") {
+			t.Fatalf("showBadge=%v: expected line1 prefix to be styled, got %q", showBadge, line1)
+		}
+		// Every reset (\x1b[m) before the end of the line must immediately open another SGR sequence,
+		// leaving no unstyled spaces (cutouts) in the selection background.
+		trimmed := strings.TrimSuffix(line1, "\x1b[m")
+		if strings.Contains(trimmed, "\x1b[m ") {
+			t.Fatalf("showBadge=%v: found unstyled space cutout in selected row line1: %q", showBadge, line1)
+		}
+		if !strings.Contains(line1, "48;5;236") {
+			t.Fatalf("showBadge=%v: expected default SelectionBg (236) in line1, got %q", showBadge, line1)
+		}
 	}
 }
 
@@ -1162,6 +1165,95 @@ func TestSidebarEnterAndClickFocusOtherTerminalUsingSelfPaneID(t *testing.T) {
 	for _, call := range runner.calls {
 		if call[0] == "switch-client" {
 			t.Fatalf("Click: unexpected switch-client: %v", runner.calls)
+		}
+	}
+}
+
+func TestPermissionBadgeOption(t *testing.T) {
+	cases := []struct {
+		raw        string
+		defaultVal bool
+		want       bool
+	}{
+		{"", false, false},
+		{"", true, true},
+		{"on", false, true},
+		{"ON", false, true},
+		{"true", false, true},
+		{"1", false, true},
+		{"yes", false, true},
+		{"off", true, false},
+		{"false", true, false},
+		{"0", true, false},
+		{"no", true, false},
+		{"invalid", false, false},
+		{"invalid", true, true},
+	}
+	for _, tc := range cases {
+		if got := parseBoolOption(tc.raw, tc.defaultVal); got != tc.want {
+			t.Errorf("parseBoolOption(%q, %v) = %v, want %v", tc.raw, tc.defaultVal, got, tc.want)
+		}
+	}
+
+	// NewModel defaults ShowPermissionBadge to false and enables it via @sidebar_permission_badge.
+	for _, tc := range []struct {
+		name string
+		opts string
+		want bool
+	}{
+		{"unset", "", false},
+		{"off", "@sidebar_permission_badge off\n", false},
+		{"on", "@sidebar_permission_badge on\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tcClient := &tmux.Client{
+				Runner: &recordingTmuxRunner{
+					responses: map[string]string{
+						"show-options -g": tc.opts,
+					},
+				},
+			}
+			m := NewModel(nil, tcClient, "%0", "dev")
+			if m.ShowPermissionBadge != tc.want {
+				t.Fatalf("ShowPermissionBadge = %v, want %v", m.ShowPermissionBadge, tc.want)
+			}
+		})
+	}
+
+	// Badges for all permission modes are hidden by default and rendered when enabled.
+	modes := []struct {
+		mode  state.PermissionMode
+		badge string
+	}{
+		{state.PermAuto, "auto"},
+		{state.PermPlan, "plan"},
+		{state.PermAcceptEdits, "edit"},
+		{state.PermDontAsk, "dontAsk"},
+		{state.PermBypassPermissions, "!"},
+		{state.PermDefer, "defer"},
+	}
+	for _, tc := range modes {
+		pane := PaneItem{
+			PaneID:       "%1",
+			SessionTitle: "Session",
+			State: state.PaneState{
+				Agent:          state.AgentClaude,
+				Status:         state.StatusIdle,
+				PermissionMode: tc.mode,
+			},
+		}
+
+		hidden := makeTestModel(32, 12, nil)
+		hiddenLine := ansi.Strip(hidden.renderPaneRow(pane, 32, false)[0])
+		if strings.Contains(hiddenLine, " "+tc.badge) {
+			t.Errorf("mode %q: expected badge hidden by default, got %q", tc.mode, hiddenLine)
+		}
+
+		shown := makeTestModel(32, 12, nil)
+		shown.ShowPermissionBadge = true
+		shownLine := ansi.Strip(shown.renderPaneRow(pane, 32, false)[0])
+		if !strings.Contains(shownLine, " "+tc.badge) {
+			t.Errorf("mode %q: expected badge %q when enabled, got %q", tc.mode, tc.badge, shownLine)
 		}
 	}
 }
