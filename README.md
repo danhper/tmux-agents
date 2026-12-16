@@ -78,6 +78,8 @@ tmux-agents setup opencode --install
 
 Set options in `~/.tmux.conf` before `tmux-agents init`. Run `tmux-agents init --print` to view all `@sidebar_*` options (width, position, keys, notifications, colors, icons).
 
+The sidebar keeps a fixed width: tmux's proportional rescaling (terminal resizes, clients of different sizes, `select-layout`) is undone automatically. Resizing a sidebar explicitly (`resize-pane` or dragging its border) sets the new width for every sidebar.
+
 ```tmux
 set -g @sidebar_width '15%'
 set -g @sidebar_position 'left'                     # left | right

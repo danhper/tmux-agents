@@ -70,9 +70,13 @@ func (c *Client) Toggle(ctx context.Context, opts ToggleOptions) error {
 	if position == "" {
 		position = "left"
 	}
-	width := strings.TrimSpace(globalOpts[OptSidebarWidth])
-	if width == "" {
-		width = "15%"
+	size := sizeArgs(strings.TrimSpace(globalOpts[OptSidebarWidth]))
+	windowWidth := 0
+	if out, err := c.Runner.Run(ctx, "display-message", "-p", "-t", windowID, "#{window_width}"); err == nil {
+		windowWidth, _ = strconv.Atoi(strings.TrimSpace(out))
+	}
+	if cols := c.targetWidth(ctx, globalOpts, windowWidth); cols > 0 {
+		size = []string{"-l", strconv.Itoa(cols)}
 	}
 
 	bin := strings.TrimSpace(opts.BinaryPath)
@@ -92,7 +96,7 @@ func (c *Client) Toggle(ctx context.Context, opts ToggleOptions) error {
 		args = append(args, "-b")
 	}
 	args = append(args, "-t", windowID)
-	args = append(args, sizeArgs(width)...)
+	args = append(args, size...)
 	if opts.PanePath != "" {
 		args = append(args, "-c", opts.PanePath)
 	}

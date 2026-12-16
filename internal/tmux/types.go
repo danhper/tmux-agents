@@ -7,6 +7,10 @@ const (
 
 	OptSidebarBin             = "@agent_sidebar_bin"
 	OptSidebarWidth           = "@sidebar_width"
+	OptSidebarWidthCols       = "@sidebar_width_cols"
+	OptSidebarWidthFrom       = "@sidebar_width_from"
+	OptSidebarSyncing         = "@sidebar_syncing"
+	OptSidebarSyncedLayout    = "@sidebar_synced_layout"
 	OptSidebarPosition        = "@sidebar_position"
 	OptSidebarBottomHeight    = "@sidebar_bottom_height"
 	OptSidebarBottomTabs      = "@sidebar_bottom_tabs"
