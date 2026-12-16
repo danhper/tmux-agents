@@ -260,7 +260,10 @@ func (m *Model) renderPaneRow(p PaneItem, width int, selected bool) []string {
 		titleColor = m.Theme.TextMuted
 	}
 
-	badge := p.State.PermissionMode.Badge()
+	var badge string
+	if m.ShowPermissionBadge {
+		badge = p.State.PermissionMode.Badge()
+	}
 	var badgeStyled string
 	badgeW := 0
 	if badge != "" {

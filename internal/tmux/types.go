@@ -15,6 +15,7 @@ const (
 	OptSidebarPosition        = "@sidebar_position"
 	OptSidebarBottomHeight    = "@sidebar_bottom_height"
 	OptSidebarBottomTabs      = "@sidebar_bottom_tabs"
+	OptSidebarPermissionBadge = "@sidebar_permission_badge"
 	OptSidebarUsageAccounts   = "@sidebar_usage_accounts"
 	OptSidebarUsageInterval   = "@sidebar_usage_interval"
 	OptSidebarUsageConfig     = "@sidebar_usage_config"
