@@ -135,15 +135,24 @@ accept_trust() {
 accept_trust "$CLAUDE_ISESS" Down Enter
 accept_trust "$CLAUDE_TA" Down Enter
 accept_trust "$CODEX" Enter
-# Codex's /clear also drops its startup notices. Codex may drop the first
-# Enter while it is still starting, so retry until the composer is empty.
+# Codex's /clear also drops its startup notices. Codex may echo the text late
+# or drop the first Enter while it is still starting, so keep pressing Enter
+# while "/clear" is in the composer, until it has stayed empty for two checks.
+sleep 2
 "${T[@]}" send-keys -t "$CODEX" -l /clear
-for _ in $(seq 20); do
+empty=0
+for _ in $(seq 40); do
     sleep 0.7
-    "${T[@]}" capture-pane -p -t "$CODEX" | grep -q "› /clear" || break
-    "${T[@]}" send-keys -t "$CODEX" Enter
+    screen="$("${T[@]}" capture-pane -p -t "$CODEX")"
+    if grep -q "› /clear" <<<"$screen"; then
+        empty=0
+        "${T[@]}" send-keys -t "$CODEX" Enter
+    elif grep -q "Ask Codex to do anything" <<<"$screen"; then
+        empty=$((empty + 1))
+        ((empty < 2)) || break
+    fi
 done
-wait_for "$CODEX" "Ask Codex to do anything"
+((empty >= 2)) || { echo "codex did not clear" >&2; exit 1; }
 # Antigravity's banner shows the account e-mail: it lives in a session the
 # recording never shows (the sidebar still tracks it).
 accept_trust "$AGY" Enter

@@ -18,7 +18,9 @@ DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SANDBOX="${TMUX_AGENTS_DEMO_SANDBOX:-${TMPDIR:-/tmp}/tmux-agents-demo}"
 export TMUX_AGENTS_DEMO_SANDBOX="$SANDBOX"
 OUT="${1:-$DEMO_DIR/demo.gif}"
-FF=8 # fast-forward speed
+FF=8        # fast-forward speed while agents think (on top of SPEED)
+SPEED=2     # playback speed of the whole GIF
+GIT_HOLD=1.5 # seconds the final Git tab stays on screen
 
 for cmd in tmux git go python3 asciinema agg claude codex agy; do
     command -v "$cmd" >/dev/null || { echo "missing: $cmd" >&2; exit 1; }
@@ -46,6 +48,19 @@ wait_status() { # wait_status <pane> <status-regex> [timeout]
         ((SECONDS < deadline)) || { echo "timed out waiting for $1 to be $2" >&2; exit 1; }
         sleep 0.2
     done
+}
+
+selection_step() { # selection_step <sidebar>: j or k toward the row awaiting approval, or nothing
+    "${T[@]}" capture-pane -e -p -t "$1" | python3 -c '
+import re, sys
+lines = sys.stdin.read().splitlines()
+plain = [re.sub(r"\x1b\[[0-9;:]*m", "", l) for l in lines]
+end = next((i for i, l in enumerate(plain) if "Activity" in l), len(plain))
+selected = next((i for i in range(2, end) if re.search(r"\x1b\[[0-9;:]*48[;:]", lines[i])), None)
+target = next((i - 2 for i in range(end) if "Approval needed" in plain[i]), None)
+if selected is not None and target is not None and selected != target:
+    print("j" if selected < target else "k")
+'
 }
 
 sidebar_of() { # sidebar_of <window>: the sidebar pane in that window
@@ -101,12 +116,18 @@ sleep 2
 normal
 sleep 1.5
 
-# Focus the sidebar, filter to Waiting (Tab x3) and jump to that agent.
-"${T[@]}" select-pane -t "$(sidebar_of work:isess)"
-sleep 0.6
-for _ in 1 2 3; do "${T[@]}" send-keys -t "$(sidebar_of work:isess)" Tab; sleep 0.5; done
-sleep 0.6
-"${T[@]}" send-keys -t "$(sidebar_of work:isess)" Enter
+# Focus the sidebar, move the selection down to that agent and jump to it.
+SIDEBAR="$(sidebar_of work:isess)"
+"${T[@]}" select-pane -t "$SIDEBAR"
+sleep 0.8
+for _ in $(seq 12); do
+    step="$(selection_step "$SIDEBAR")"
+    [[ -n "$step" ]] || break
+    "${T[@]}" send-keys -t "$SIDEBAR" "$step"
+    sleep 0.45
+done
+sleep 0.5
+"${T[@]}" send-keys -t "$SIDEBAR" Enter
 sleep 2
 
 # Approve the edit; the agent finishes.
@@ -123,34 +144,33 @@ sleep 1
 normal
 sleep 1.5
 
-# Back to the sidebar: show every agent again, then this repository's Git tab.
+# Back to the sidebar: this repository's Git tab.
 SIDEBAR="$(sidebar_of work:tmux-agents)"
 "${T[@]}" select-pane -t "$SIDEBAR"
 sleep 0.5
-# Each sidebar keeps its own filter: cycle until every project is listed.
-for _ in 1 2 3 4 5 6; do
-    "${T[@]}" capture-pane -p -t "$SIDEBAR" | grep -q '^telepane' && break
-    "${T[@]}" send-keys -t "$SIDEBAR" Tab
-    sleep 0.35
-done
-sleep 1
+sleep 0.8
 "${T[@]}" send-keys -t "$SIDEBAR" BTab
-sleep 3.5
+sleep 1
 
 now > "$SANDBOX/end"
 "${T[@]}" detach-client -a 2>/dev/null || true
 for c in $("${T[@]}" list-clients -F '#{client_name}'); do "${T[@]}" detach-client -t "$c"; done
 wait "$REC" || true
 
-# Cut the detach (tmux clears the screen), fast-forward, render.
+# End shortly after the Git tab renders (that also cuts the detach, which
+# clears the screen), fast-forward, render.
 python3 - "$CAST" "$(cat "$SANDBOX/end")" <<'PY'
 import json, sys
 path, end = sys.argv[1], float(sys.argv[2])
 header, *events = open(path).read().splitlines()
-events = [e for e in events if json.loads(e)[0] < end]
+times = [json.loads(e)[0] for e in events]
+git = next((t for t, e in zip(times, events) if "Unstaged" in json.loads(e)[2]), None)
+if git is not None:
+    end = min(end, git + 0.1)
+events = [e for t, e in zip(times, events) if t <= end]
 open(path, "w").write("\n".join([header, *events]) + "\n")
 PY
 python3 "$DEMO_DIR/retime.py" "$CAST" "$SEGMENTS" "$SANDBOX/demo.fast.cast"
-agg -q --font-family "DejaVu Sans Mono,Noto Sans Mono" --font-size 14 \
-    --idle-time-limit 3 --last-frame-duration 3 "$SANDBOX/demo.fast.cast" "$OUT"
+agg -q --font-family "DejaVu Sans Mono,Noto Sans Mono" --font-size 14 --speed "$SPEED" \
+    --idle-time-limit 1.5 --last-frame-duration "$GIT_HOLD" "$SANDBOX/demo.fast.cast" "$OUT"
 echo "wrote $OUT"
