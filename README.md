@@ -99,6 +99,8 @@ The sidebar can also list agent sessions running on your **other machines**, mar
 
 The `/` jump popup lists the remote sessions too, and after this machine's own panes it lists the other machines' panes that run no agent: shells and any other program. Choosing one opens it the same way. Sidebar panes, panes of unreachable machines and telepane's own viewer windows are left out.
 
+A row for a pane that runs no agent ends with where the pane is, as tmux writes it: `session:window`, plus `.pane` when several listed panes share the window. These rows are in tmux's own order, so two shells in the same directory can be told apart by their window number.
+
 The cross-machine plumbing is [`telepane`](https://github.com/danhper/telepane): tmux-agents only reads the files it maintains and runs `telepane open <host>:<pane>`. On **every machine** (including the one running the sidebar), run telepane and tell it to share tmux-agents state with its peers:
 
 ```bash

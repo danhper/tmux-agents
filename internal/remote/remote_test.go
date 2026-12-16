@@ -171,15 +171,15 @@ func TestLoadAllListsPanesWithoutAnAgent(t *testing.T) {
 	dir := t.TempDir()
 	opt := func(k, v string) map[string]any { return map[string]any{"options": map[string]string{k: v}} }
 	writeJSON(t, filepath.Join(dir, "hosts", "atlas.json"), hostDoc("atlas", true,
-		hp("%1", "claude", "/home/u/api", nil),                             // agent
-		hp("%2", "fish", "/home/u/proj", map[string]any{"title": "atlas"}), // shell
-		hp("%3", "zsh", "/home/u/shell", nil),                              // codex back at a shell
-		hp("%4", "claude", "/home/u/nostate", nil),                         // agent tmux-agents has no state for
-		hp("%5", "tmux-agents", "/home/u", nil),                            // sidebar, by command
-		hp("%6", "fish", "/home/u", opt("@pane_role", "sidebar")),          // sidebar, by role
-		hp("%7", "telepane", "/home/u", nil),                               // viewer, by command
-		hp("%8", "fish", "/home/u", opt("@telepane_target", "desk:%3")),    // viewer, by option
-		hp("%9", "fish", "/home/u/dead", map[string]any{"dead": true}),     // dead
+		hp("%1", "claude", "/home/u/api", nil), // agent
+		hp("%2", "fish", "/home/u/proj", map[string]any{"title": "atlas", "window_index": 3, "index": 2}), // shell
+		hp("%3", "zsh", "/home/u/shell", nil),                           // codex back at a shell
+		hp("%4", "claude", "/home/u/nostate", nil),                      // agent tmux-agents has no state for
+		hp("%5", "tmux-agents", "/home/u", nil),                         // sidebar, by command
+		hp("%6", "fish", "/home/u", opt("@pane_role", "sidebar")),       // sidebar, by role
+		hp("%7", "telepane", "/home/u", nil),                            // viewer, by command
+		hp("%8", "fish", "/home/u", opt("@telepane_target", "desk:%3")), // viewer, by option
+		hp("%9", "fish", "/home/u/dead", map[string]any{"dead": true}),  // dead
 	))
 	writeJSON(t, filepath.Join(dir, "hosts", "gone.json"), hostDoc("gone", false,
 		hp("%1", "fish", "/home/u/old", nil), // host cannot be reached
@@ -208,7 +208,7 @@ func TestLoadAllListsPanesWithoutAnAgent(t *testing.T) {
 	if len(got) != 4 {
 		t.Errorf("unexpected panes: %+v", others)
 	}
-	want := OtherPane{Host: hosts[0], PaneID: "%2", SessionName: "main", WindowName: "api", Command: "fish", Title: "atlas", Cwd: "/home/u/proj"}
+	want := OtherPane{Host: hosts[0], PaneID: "%2", SessionName: "main", WindowName: "api", WindowIndex: 3, PaneIndex: 2, Command: "fish", Title: "atlas", Cwd: "/home/u/proj"}
 	if p := got["atlas:%2"]; p != want {
 		t.Errorf("pane %%2: %+v, want %+v", p, want)
 	}

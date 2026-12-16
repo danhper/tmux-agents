@@ -56,6 +56,10 @@ type LivePane struct {
 	SidebarPID      int
 	// TelepaneTarget is the window's @telepane_target ("host:pane") when it shows a remote pane.
 	TelepaneTarget string
+	// WindowIndex and PaneIndex are the numbers tmux shows for the window and the pane,
+	// or -1 when tmux did not report them.
+	WindowIndex int
+	PaneIndex   int
 }
 
 // IsSidebar reports whether this pane is a sidebar instance.

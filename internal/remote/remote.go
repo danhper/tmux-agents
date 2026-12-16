@@ -30,6 +30,8 @@ type Pane struct {
 	PaneID      string // remote pane id, e.g. "%12"
 	SessionName string
 	WindowName  string
+	WindowIndex int
+	PaneIndex   int
 	Cwd         string
 	State       state.PaneState
 	Activity    []state.ActivityEntry
@@ -45,6 +47,8 @@ type OtherPane struct {
 	PaneID      string // remote pane id, e.g. "%12"
 	SessionName string
 	WindowName  string
+	WindowIndex int
+	PaneIndex   int
 	Command     string
 	Title       string
 	Cwd         string
@@ -107,6 +111,7 @@ type hostPane struct {
 	Session     string            `json:"session"`
 	Window      string            `json:"window"`
 	WindowIndex int               `json:"window_index"`
+	Index       int               `json:"index"`
 	Command     string            `json:"command"`
 	Title       string            `json:"title"`
 	Path        string            `json:"path"`
@@ -240,6 +245,8 @@ func loadHostPanes(dir, stem string, host Host, hf hostFile) ([]Pane, []OtherPan
 				PaneID:      hp.ID,
 				SessionName: hp.Session,
 				WindowName:  hp.Window,
+				WindowIndex: hp.WindowIndex,
+				PaneIndex:   hp.Index,
 				Cwd:         cwd,
 				State:       m.ps,
 				Activity:    entries,
@@ -254,6 +261,8 @@ func loadHostPanes(dir, stem string, host Host, hf hostFile) ([]Pane, []OtherPan
 			PaneID:      hp.ID,
 			SessionName: hp.Session,
 			WindowName:  hp.Window,
+			WindowIndex: hp.WindowIndex,
+			PaneIndex:   hp.Index,
 			Command:     hp.Command,
 			Title:       hp.Title,
 			Cwd:         hp.Path,

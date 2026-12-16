@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -31,6 +32,11 @@ type JumpItem struct {
 	SessionName string
 	WindowID    string
 	WindowName  string
+	// WindowIndex and PaneIndex are the numbers tmux shows for the window and the
+	// pane. They are only meaningful when Indexed is set.
+	WindowIndex int
+	PaneIndex   int
+	Indexed     bool
 	Active      bool
 	Command     string
 	Cwd         string
@@ -182,6 +188,9 @@ func LoadJumpItems(ctx context.Context, tc *tmux.Client, store *state.Store, sc 
 			SessionName: lp.SessionName,
 			WindowID:    lp.WindowID,
 			WindowName:  lp.WindowName,
+			WindowIndex: lp.WindowIndex,
+			PaneIndex:   lp.PaneIndex,
+			Indexed:     lp.WindowIndex >= 0 && lp.PaneIndex >= 0,
 			Active:      active,
 			Command:     lp.CurrentCommand,
 			Cwd:         e.cwd,
@@ -235,6 +244,9 @@ func LoadRemoteJumpItems(panes []remote.Pane) []JumpItem {
 			PaneID:         it.PaneID,
 			SessionName:    it.SessionName,
 			WindowName:     it.WindowName,
+			WindowIndex:    rp.WindowIndex,
+			PaneIndex:      rp.PaneIndex,
+			Indexed:        true,
 			Cwd:            it.Cwd,
 			RepoName:       it.RepoName,
 			Branch:         it.Branch,
@@ -276,6 +288,9 @@ func LoadRemoteOtherJumpItems(panes []remote.OtherPane) []JumpItem {
 			PaneID:      rp.PaneID,
 			SessionName: rp.SessionName,
 			WindowName:  rp.WindowName,
+			WindowIndex: rp.WindowIndex,
+			PaneIndex:   rp.PaneIndex,
+			Indexed:     true,
 			Command:     rp.Command,
 			Cwd:         rp.Cwd,
 			RepoName:    repo,
@@ -290,6 +305,20 @@ func statusOrIdle(s state.PaneStatus) state.PaneStatus {
 		return state.StatusIdle
 	}
 	return s
+}
+
+// windowKey identifies the window an item is in, across machines.
+func (it JumpItem) windowKey() string {
+	return fmt.Sprintf("%s\x00%s\x00%d", it.Host, it.SessionName, it.WindowIndex)
+}
+
+// windowAddress is the session and window number as tmux writes them, such as "work:3",
+// or just the session name when the window number is not known.
+func (it JumpItem) windowAddress() string {
+	if !it.Indexed {
+		return it.SessionName
+	}
+	return fmt.Sprintf("%s:%d", it.SessionName, it.WindowIndex)
 }
 
 // Target returns "host:pane" for remote items, "" for local ones.
@@ -322,8 +351,8 @@ func nonAgentTitle(title, win, cmd, paneID string) string {
 }
 
 // SortJumpItems orders items with agents first (by status priority, repo, title),
-// followed by non-agent panes: this machine's, then each other machine's (by session,
-// repo, title).
+// followed by non-agent panes: this machine's, then each other machine's, in tmux's own
+// order of session, window and pane.
 func SortJumpItems(items []JumpItem) {
 	slices.SortStableFunc(items, func(a, b JumpItem) int {
 		if a.IsAgent != b.IsAgent {
@@ -349,6 +378,20 @@ func SortJumpItems(items []JumpItem) {
 		}
 		if c := strings.Compare(strings.ToLower(a.SessionName), strings.ToLower(b.SessionName)); c != 0 {
 			return c
+		}
+		// Items without window numbers go last within a session, so that the order
+		// stays consistent when both kinds are present.
+		if a.Indexed != b.Indexed {
+			if a.Indexed {
+				return -1
+			}
+			return 1
+		}
+		if a.Indexed {
+			if c := cmp.Compare(a.WindowIndex, b.WindowIndex); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.PaneIndex, b.PaneIndex)
 		}
 		if c := strings.Compare(strings.ToLower(a.RepoName), strings.ToLower(b.RepoName)); c != 0 {
 			return c
@@ -419,7 +462,7 @@ func bestFieldScore(it JumpItem, token string) int {
 		{it.Branch, 25},
 		{it.WindowName, 20},
 		{it.Command, 20},
-		{it.SessionName, 15},
+		{it.windowAddress(), 15},
 		{it.Host, 20},
 		{it.Prompt, 10},
 	}
@@ -508,16 +551,31 @@ type JumpModel struct {
 	Height int
 
 	rowYStart int
+	// sharedWindows holds the windows that more than one item lives in. Only their
+	// rows need the pane number to be told apart.
+	sharedWindows map[string]bool
 }
 
 // NewJumpModel initializes a JumpModel with preloaded items and theme options.
 func NewJumpModel(items []JumpItem, opts map[string]string) *JumpModel {
 	m := &JumpModel{
-		Items:  items,
-		Theme:  theme.ColorsFromOptions(opts),
-		Icons:  theme.IconsFromOptions(opts),
-		Width:  72,
-		Height: 18,
+		Items:         items,
+		Theme:         theme.ColorsFromOptions(opts),
+		Icons:         theme.IconsFromOptions(opts),
+		Width:         72,
+		Height:        18,
+		sharedWindows: map[string]bool{},
+	}
+	seen := map[string]bool{}
+	for _, it := range items {
+		if !it.Indexed {
+			continue
+		}
+		key := it.windowKey()
+		if seen[key] {
+			m.sharedWindows[key] = true
+		}
+		seen[key] = true
 	}
 	m.refilter()
 	return m
@@ -811,7 +869,11 @@ func (m *JumpModel) renderJumpRow(it JumpItem, width int, selected bool) string 
 	if it.IsAgent {
 		metaParts = append(metaParts, it.Agent.Label())
 	} else if it.SessionName != "" {
-		metaParts = append(metaParts, it.SessionName)
+		addr := it.windowAddress()
+		if it.Indexed && m.sharedWindows[it.windowKey()] {
+			addr += fmt.Sprintf(".%d", it.PaneIndex)
+		}
+		metaParts = append(metaParts, addr)
 	}
 	if it.Host != "" {
 		label := it.Host

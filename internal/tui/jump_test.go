@@ -46,7 +46,7 @@ func TestRemotePanesWithoutAnAgentInThePicker(t *testing.T) {
 	studio := remote.Host{Name: "studio", Connected: true}
 	atlas := remote.Host{Name: "atlas", Connected: true}
 	remoteItems := LoadRemoteOtherJumpItems([]remote.OtherPane{
-		{Host: studio, PaneID: "%7", SessionName: "main", WindowName: "logs", Command: "tail", Cwd: "/Users/u/work/api"},
+		{Host: studio, PaneID: "%7", SessionName: "main", WindowName: "logs", WindowIndex: 4, PaneIndex: 1, Command: "tail", Cwd: "/Users/u/work/api"},
 		{Host: atlas, PaneID: "%3", SessionName: "main", WindowName: "fish", Command: "fish", Title: "atlas", Cwd: "/home/u"},
 		{Host: atlas, PaneID: "%4", Title: "only a title"},
 		{Host: atlas, PaneID: "%5"},
@@ -82,8 +82,47 @@ func TestRemotePanesWithoutAnAgentInThePicker(t *testing.T) {
 
 	m := NewJumpModel(items, nil)
 	m.Width, m.Height = 90, 12
-	if row := ansi.Strip(m.renderJumpRow(logs, 90, false)); !strings.Contains(row, "logs (tail)") || !strings.Contains(row, "api · main · studio") {
+	if row := ansi.Strip(m.renderJumpRow(logs, 90, false)); !strings.Contains(row, "logs (tail)") || !strings.Contains(row, "api · main:4 · studio") {
 		t.Fatalf("row: %q", row)
+	}
+}
+
+// Two shells in the same session and directory used to produce identical rows.
+func TestJumpRowsCarryTheTmuxAddress(t *testing.T) {
+	shell := func(id string, window, pane int) JumpItem {
+		return JumpItem{PaneID: id, SessionName: "8", WindowName: "fish", Command: "fish", RepoName: "api", Title: "fish",
+			WindowIndex: window, PaneIndex: pane, Indexed: true}
+	}
+	items := []JumpItem{
+		shell("%50", 5, 1),
+		shell("%32", 3, 2), // shares window 3 with %31
+		shell("%20", 2, 1),
+		shell("%31", 3, 1),
+		{PaneID: "%9", SessionName: "8", RepoName: "aaa", Title: "no numbers"},
+	}
+	SortJumpItems(items)
+	var order []string
+	for _, it := range items {
+		order = append(order, it.PaneID)
+	}
+	// tmux's own order, and the item without numbers last.
+	if got, want := strings.Join(order, " "), "%20 %31 %32 %50 %9"; got != want {
+		t.Fatalf("order %q, want %q", got, want)
+	}
+
+	m := NewJumpModel(items, nil)
+	meta := func(it JumpItem) string {
+		row := strings.TrimSpace(ansi.Strip(m.renderJumpRow(it, 60, false)))
+		return row[strings.LastIndex(row, "  ")+2:]
+	}
+	for i, want := range []string{"api · 8:2", "api · 8:3.1", "api · 8:3.2", "api · 8:5", "aaa · 8"} {
+		if got := meta(items[i]); got != want {
+			t.Errorf("row %d: %q, want %q", i, got, want)
+		}
+	}
+
+	if f := FilterJumpItems(items, "8:5"); len(f) == 0 || f[0].PaneID != "%50" {
+		t.Errorf("filter by address: %+v", f)
 	}
 }
 

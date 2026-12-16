@@ -59,6 +59,23 @@ func TestListPanesDeduplicatesGroupedSessions(t *testing.T) {
 	}
 }
 
+func TestListPanesReadsWindowAndPaneNumbers(t *testing.T) {
+	numbered := strings.Join([]string{"s1", "@1", "dev", "1", "%1", "1", "11", "fish", "/repo", "", "0", "", "0", "1", "", "3", "2"}, fieldSep)
+	// Output without the two trailing fields, as an older format produced.
+	bare := strings.Join([]string{"s1", "@2", "dev", "0", "%2", "1", "22", "fish", "/repo", "", "0", "", "0"}, fieldSep)
+	c := &Client{Runner: &fakeRunner{responses: map[string]string{"list-panes -a": numbered + "\n" + bare}}}
+	panes, err := c.ListPanes(context.Background())
+	if err != nil || len(panes) != 2 {
+		t.Fatalf("ListPanes: %v %+v", err, panes)
+	}
+	if panes[0].WindowIndex != 3 || panes[0].PaneIndex != 2 {
+		t.Errorf("numbers = %d.%d, want 3.2", panes[0].WindowIndex, panes[0].PaneIndex)
+	}
+	if panes[1].WindowIndex != -1 || panes[1].PaneIndex != -1 {
+		t.Errorf("missing numbers = %d.%d, want -1.-1", panes[1].WindowIndex, panes[1].PaneIndex)
+	}
+}
+
 func TestAutoCloseGuardsSharedMultiClientSession(t *testing.T) {
 	r := &fakeRunner{responses: map[string]string{
 		"list-panes -t @1":      "sidebar",

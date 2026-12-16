@@ -89,6 +89,8 @@ var listPanesFormat = strings.Join([]string{
 	"#{@sidebar_pid}",
 	"#{session_attached}",
 	"#{" + OptTelepaneTarget + "}",
+	"#{window_index}",
+	"#{pane_index}",
 }, fieldSep)
 
 // ListPanes queries all panes across all sessions in a single tmux call,
@@ -123,6 +125,15 @@ func (c *Client) ListPanes(ctx context.Context) ([]LivePane, error) {
 		if len(parts) >= 15 {
 			telepaneTarget = strings.TrimSpace(parts[14])
 		}
+		windowIndex, paneIndex := -1, -1
+		if len(parts) >= 17 {
+			if n, err := strconv.Atoi(strings.TrimSpace(parts[15])); err == nil {
+				windowIndex = n
+			}
+			if n, err := strconv.Atoi(strings.TrimSpace(parts[16])); err == nil {
+				paneIndex = n
+			}
+		}
 		raw = append(raw, LivePane{
 			SessionName:     parts[0],
 			SessionAttached: attached,
@@ -139,6 +150,8 @@ func (c *Client) ListPanes(ctx context.Context) ([]LivePane, error) {
 			Role:            parts[11],
 			SidebarPID:      sidebarPID,
 			TelepaneTarget:  telepaneTarget,
+			WindowIndex:     windowIndex,
+			PaneIndex:       paneIndex,
 		})
 	}
 
