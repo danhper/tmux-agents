@@ -11,6 +11,7 @@ const (
 	OptSidebarWidthFrom       = "@sidebar_width_from"
 	OptSidebarSyncing         = "@sidebar_syncing"
 	OptSidebarSyncedLayout    = "@sidebar_synced_layout"
+	OptSidebarDragging        = "@sidebar_dragging"
 	OptSidebarPosition        = "@sidebar_position"
 	OptSidebarBottomHeight    = "@sidebar_bottom_height"
 	OptSidebarBottomTabs      = "@sidebar_bottom_tabs"

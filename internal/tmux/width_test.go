@@ -143,3 +143,39 @@ func TestToggleUsesStoredSidebarWidth(t *testing.T) {
 	}
 	t.Fatalf("no split-window call: %v", r.calls)
 }
+
+func TestBindDragEndRespectsUserBinding(t *testing.T) {
+	bound := func(r *fakeRunner) bool {
+		for _, call := range r.calls {
+			if call[0] == "bind-key" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Unbound (tmux reports an error): bind it.
+	r := &fakeRunner{responses: map[string]string{}}
+	(&Client{Runner: r}).bindDragEnd(context.Background())
+	if !bound(r) {
+		t.Fatalf("expected bind-key when %s is unbound, calls=%v", dragEndKey, r.calls)
+	}
+
+	// Already ours (config reload): rebind.
+	r = &fakeRunner{responses: map[string]string{
+		"list-keys": "bind-key -T root MouseDragEnd1Border if-shell -F #{@sidebar_dragging} ...",
+	}}
+	(&Client{Runner: r}).bindDragEnd(context.Background())
+	if !bound(r) {
+		t.Fatalf("expected our own binding to be refreshed, calls=%v", r.calls)
+	}
+
+	// The user's own binding: leave it.
+	r = &fakeRunner{responses: map[string]string{
+		"list-keys": "bind-key -T root MouseDragEnd1Border display-message hi",
+	}}
+	(&Client{Runner: r}).bindDragEnd(context.Background())
+	if bound(r) {
+		t.Fatalf("expected the user's binding to be kept, calls=%v", r.calls)
+	}
+}

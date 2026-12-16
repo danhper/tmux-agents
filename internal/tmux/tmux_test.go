@@ -181,8 +181,8 @@ func TestInitSetsBinaryAndSourcesEmbeddedConfig(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 
-	if len(r.calls) != 2 {
-		t.Fatalf("expected 2 tmux calls, got %d: %v", len(r.calls), r.calls)
+	if len(r.calls) < 2 {
+		t.Fatalf("expected at least 2 tmux calls, got %d: %v", len(r.calls), r.calls)
 	}
 	if got := strings.Join(r.calls[0], " "); got != "set-option -g @agent_sidebar_bin /opt/bin/tmux-agents" {
 		t.Fatalf("unexpected first call: %q", got)
