@@ -25,13 +25,15 @@ type (
 	remoteLoadedMsg  struct{ panes []remote.Pane }
 	remoteOpenMsg    struct {
 		target string
+		paneID string
 		err    error
 	}
 	clearNoticeMsg struct{ seq int }
 )
 
-// OpenRemoteFunc opens "host:pane" in a local tmux window using the given telepane binary.
-type OpenRemoteFunc func(ctx context.Context, bin, target string) error
+// OpenRemoteFunc opens "host:pane" in a local tmux window using the given telepane binary
+// and returns the local tmux window ID without changing focus.
+type OpenRemoteFunc func(ctx context.Context, bin, target string) (string, error)
 
 // Key identifies a row uniquely: remote pane IDs can collide with local ones.
 func (p PaneItem) Key() string {
@@ -159,11 +161,13 @@ func (m *Model) setNotice(text string) tea.Cmd {
 	return tea.Tick(noticeDuration, func(time.Time) tea.Msg { return clearNoticeMsg{seq: seq} })
 }
 
-// openRemote runs `telepane open host:pane` off the UI thread.
+// openRemote runs `telepane open --print host:pane` off the UI thread and focuses
+// the non-sidebar pane inside the resulting local tmux window.
 func (m *Model) openRemote(p PaneItem) tea.Cmd {
 	m.sidebarFocused = false
 	target := p.Host + ":" + p.PaneID
 	tc := m.Tmux
+	selfPaneID := m.SelfPaneID
 	open := m.OpenRemote
 	if open == nil {
 		open = remote.Open
@@ -177,14 +181,26 @@ func (m *Model) openRemote(p PaneItem) tea.Cmd {
 				bin = v
 			}
 		}
-		return remoteOpenMsg{target: target, err: open(ctx, bin, target)}
+		windowID, err := open(ctx, bin, target)
+		if err != nil {
+			return remoteOpenMsg{target: target, err: err}
+		}
+		var paneID string
+		if tc != nil && tc.Runner != nil {
+			paneID, err = tc.FocusTelepaneWindow(ctx, windowID, target, selfPaneID, "")
+		}
+		return remoteOpenMsg{target: target, paneID: paneID, err: err}
 	}
 }
 
 func (m *Model) handleRemoteOpened(msg remoteOpenMsg) tea.Cmd {
 	if msg.err == nil {
+		if msg.paneID != "" {
+			m.lastActivePaneID = msg.paneID
+		}
 		return m.cmdRefresh(false)
 	}
+	m.sidebarFocused = true
 	text := msg.err.Error()
 	if errors.Is(msg.err, remote.ErrBinaryNotFound) {
 		text = fmt.Sprintf("%v (set %s)", msg.err, tmux.OptSidebarTelepaneBin)

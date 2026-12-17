@@ -342,3 +342,147 @@ func TestSelectWindowAndPaneTargetsGroupedSessionWithoutDisturbingOther(t *testi
 		t.Fatalf("$1 active window = %q (err=%v), want %q", active1, err, win0)
 	}
 }
+
+func paneRow(session, winID, paneID, active, pid, cmd, role, sidebarPID, attached, telepaneTarget string) string {
+	return strings.Join([]string{
+		session, winID, "w", "1", paneID, active, pid, cmd, "/p", "", "0", role, sidebarPID, attached, telepaneTarget, "0", "0",
+	}, fieldSep)
+}
+
+func TestFocusTelepaneWindowSelectsTelepanePaneInsteadOfSidebar(t *testing.T) {
+	r := &fakeRunner{responses: map[string]string{
+		"list-clients":              clientRow("/dev/pts/0", "1001", "$0", "work", "100", "attached,focused,UTF-8"),
+		"display-message -p -t %20": "$0" + fieldSep + "work",
+		"list-panes -a": strings.Join([]string{
+			// Sidebar is currently the active pane in @7; telepane pane is inactive, plus an extra local shell.
+			paneRow("work", "@7", "%20", "1", "3002", "tmux-agents", "sidebar", "3002", "1", "atlas:%12"),
+			paneRow("work", "@7", "%21", "0", "3003", "fish", "", "", "1", "atlas:%12"),
+			paneRow("work", "@7", "%19", "0", "3001", "telepane", "", "", "1", "atlas:%12"),
+		}, "\n"),
+	}}
+	c := &Client{Runner: r, Getenv: func(string) string { return "" }}
+
+	paneID, err := c.FocusTelepaneWindow(context.Background(), "@7", "atlas:%12", "%20", "")
+	if err != nil {
+		t.Fatalf("FocusTelepaneWindow: %v", err)
+	}
+	if paneID != "%19" {
+		t.Fatalf("paneID = %q, want %%19", paneID)
+	}
+	wantTail := [][]string{
+		{"select-window", "-t", "$0:@7"},
+		{"select-pane", "-t", "%19"},
+	}
+	if got := r.calls[len(r.calls)-2:]; !reflect.DeepEqual(got, wantTail) {
+		t.Fatalf("calls = %v, want tail %v", r.calls, wantTail)
+	}
+}
+
+func TestFocusTelepaneWindowFocusesOtherTerminalAndFallsBackToTarget(t *testing.T) {
+	r := &fakeRunner{responses: map[string]string{
+		"list-clients": strings.Join([]string{
+			clientRow("/dev/pts/0", "1001", "$0", "work", "100", "attached,focused,UTF-8"),
+			clientRow("/dev/pts/3", "2002", "$1", "personal", "90", "attached,UTF-8"),
+		}, "\n"),
+		"display-message -p -t %10": "$0" + fieldSep + "work",
+		"list-panes -a": strings.Join([]string{
+			paneRow("personal", "@5", "%8", "1", "3002", "tmux-agents", "sidebar", "3002", "1", "atlas:%12"),
+			paneRow("personal", "@5", "%7", "0", "3001", "telepane", "", "", "1", "atlas:%12"),
+		}, "\n"),
+	}}
+	foc := &fakeFocuser{results: map[int]bool{2002: true}}
+	c := &Client{Runner: r, Focuser: foc, Getenv: func(string) string { return "" }}
+
+	// Empty windowID still resolves via @telepane_target and focuses the other terminal.
+	paneID, err := c.FocusTelepaneWindow(context.Background(), "", "atlas:%12", "%10", "")
+	if err != nil {
+		t.Fatalf("FocusTelepaneWindow: %v", err)
+	}
+	if paneID != "%7" {
+		t.Fatalf("paneID = %q, want %%7", paneID)
+	}
+	if len(foc.calls) != 1 || foc.calls[0].target.PID != 2002 {
+		t.Fatalf("expected other terminal 2002 focused, got %+v", foc.calls)
+	}
+	for _, call := range r.calls {
+		if call[0] == "switch-client" {
+			t.Fatalf("unexpected switch-client: %v", r.calls)
+		}
+	}
+}
+
+func TestFocusTelepaneWindowRealTmuxMovesFocusOffSidebar(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	ctx := context.Background()
+	r := isolatedTmuxRunner{socket: fmt.Sprintf("tmux-agents-telepane-focus-%d-%d", os.Getpid(), time.Now().UnixNano())}
+	c := &Client{Runner: r, Getenv: func(string) string { return "" }}
+	t.Cleanup(func() {
+		_, _ = r.Run(ctx, "kill-server")
+	})
+
+	if _, err := r.Run(ctx, "-f", "/dev/null", "new-session", "-d", "-s", "work", "sleep 30"); err != nil {
+		t.Fatalf("new-session: %v", err)
+	}
+	teleWin, err := r.Run(ctx, "display-message", "-p", "-t", "work", "#{window_id}")
+	if err != nil {
+		t.Fatalf("teleWin: %v", err)
+	}
+	telePane, err := r.Run(ctx, "display-message", "-p", "-t", "work", "#{pane_id}")
+	if err != nil {
+		t.Fatalf("telePane: %v", err)
+	}
+	if _, err := r.Run(ctx, "set-option", "-w", "-t", teleWin, OptTelepaneTarget, "atlas:%12"); err != nil {
+		t.Fatalf("set @telepane_target: %v", err)
+	}
+	// Create a sidebar pane in the same window and focus it (the exact state left after
+	// moving to the sidebar in a remote window).
+	sidebarPane, err := r.Run(ctx, "split-window", "-h", "-b", "-t", teleWin, "-P", "-F", "#{pane_id}", "sleep 30")
+	if err != nil {
+		t.Fatalf("split-window: %v", err)
+	}
+	if err := c.SetPaneOption(ctx, sidebarPane, OptPaneRole, RoleSidebar); err != nil {
+		t.Fatalf("set @pane_role: %v", err)
+	}
+
+	// Open a second window and leave focus on its sidebar too.
+	otherWin, err := r.Run(ctx, "new-window", "-t", "work", "-P", "-F", "#{window_id}", "sleep 30")
+	if err != nil {
+		t.Fatalf("new-window: %v", err)
+	}
+	otherSidebar, err := r.Run(ctx, "split-window", "-h", "-b", "-t", otherWin, "-P", "-F", "#{pane_id}", "sleep 30")
+	if err != nil {
+		t.Fatalf("split-window other: %v", err)
+	}
+	if err := c.SetPaneOption(ctx, otherSidebar, OptPaneRole, RoleSidebar); err != nil {
+		t.Fatalf("set @pane_role other: %v", err)
+	}
+
+	// Jumping from the other window's sidebar must select teleWin AND focus telePane (not sidebarPane).
+	focused, err := c.FocusTelepaneWindow(ctx, teleWin, "atlas:%12", otherSidebar, "")
+	if err != nil {
+		t.Fatalf("FocusTelepaneWindow from other window: %v", err)
+	}
+	if focused != telePane {
+		t.Fatalf("focused = %q, want %q", focused, telePane)
+	}
+	activeWin, _ := r.Run(ctx, "display-message", "-p", "-t", "work", "#{window_id}")
+	activePane, _ := r.Run(ctx, "display-message", "-p", "-t", "work", "#{pane_id}")
+	if activeWin != teleWin || activePane != telePane {
+		t.Fatalf("after jump from other window: win=%q pane=%q, want win=%q pane=%q", activeWin, activePane, teleWin, telePane)
+	}
+
+	// Re-focusing the sidebar in teleWin and jumping to the same remote session must also move focus off the sidebar.
+	if _, err := r.Run(ctx, "select-pane", "-t", sidebarPane); err != nil {
+		t.Fatalf("select sidebar: %v", err)
+	}
+	if _, err := c.FocusTelepaneWindow(ctx, teleWin, "atlas:%12", sidebarPane, ""); err != nil {
+		t.Fatalf("FocusTelepaneWindow from same window: %v", err)
+	}
+	activePane, _ = r.Run(ctx, "display-message", "-p", "-t", teleWin, "#{pane_id}")
+	if activePane != telePane {
+		t.Fatalf("after jump from same window: pane=%q, want %q", activePane, telePane)
+	}
+}

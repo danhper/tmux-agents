@@ -440,14 +440,20 @@ func newJumpCmd(streams IO) *cobra.Command {
 			if _, err := prog.Run(); err != nil {
 				return err
 			}
-			if model.Chosen != nil && model.Chosen.Host != "" {
-				bin := strings.TrimSpace(opts[tmux.OptSidebarTelepaneBin])
-				return remote.Open(ctx, bin, model.Chosen.Target())
-			}
 			if model.Chosen != nil {
 				sourcePane := strings.TrimSpace(paneFlag)
 				if sourcePane == "" {
 					sourcePane = strings.TrimSpace(streams.Getenv("TMUX_PANE"))
+				}
+				if model.Chosen.Host != "" {
+					bin := strings.TrimSpace(opts[tmux.OptSidebarTelepaneBin])
+					target := model.Chosen.Target()
+					windowID, err := remote.Open(ctx, bin, target)
+					if err != nil {
+						return err
+					}
+					_, err = tc.FocusTelepaneWindow(ctx, windowID, target, sourcePane, strings.TrimSpace(clientFlag))
+					return err
 				}
 				return tc.FocusPaneWithOptions(ctx, tmux.FocusOptions{
 					SessionName:  model.Chosen.SessionName,
