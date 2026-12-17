@@ -708,7 +708,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if selfPaneID != "" {
 					jumpCmd = fmt.Sprintf("%q jump --pane %q", bin, selfPaneID)
 				}
-				_, _ = m.Tmux.Runner.Run(ctx, "display-popup", "-E", "-w", "70%", "-h", "55%", "-b", "rounded", "-S", "fg=colour240", jumpCmd)
+				// tmux 3.6+ paints popups with a themed grey by default
+				// (popup-style); the jump colours are chosen for the
+				// terminal's own background, so use it. "terminal" is the
+				// terminal's colour; "default" would inherit popup-style.
+				_, _ = m.Tmux.Runner.Run(ctx, "display-popup", "-E", "-w", "70%", "-h", "55%", "-b", "rounded",
+					"-s", "bg=terminal,fg=terminal", "-S", "bg=terminal,fg=colour240", jumpCmd)
 			}()
 		}
 		return m, nil
