@@ -232,7 +232,7 @@ func TestOpenRunsBinaryAndReportsFailures(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "args")
 	okBin := filepath.Join(dir, "fake-telepane")
-	writeRaw(t, okBin, "#!/bin/sh\necho \"$@\" > "+log+"\n")
+	writeRaw(t, okBin, "#!/bin/sh\necho \"$@\" > "+log+"\necho \"@7\"\n")
 	badBin := filepath.Join(dir, "bad-telepane")
 	writeRaw(t, badBin, "#!/bin/sh\necho 'no such host' >&2\nexit 3\n")
 	for _, b := range []string{okBin, badBin} {
@@ -240,16 +240,20 @@ func TestOpenRunsBinaryAndReportsFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := Open(t.Context(), okBin, "atlas:%12"); err != nil {
+	winID, err := Open(t.Context(), okBin, "atlas:%12")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(log); string(got) != "open atlas:%12\n" {
+	if winID != "@7" {
+		t.Fatalf("winID = %q, want @7", winID)
+	}
+	if got, _ := os.ReadFile(log); string(got) != "open --print atlas:%12\n" {
 		t.Fatalf("args: %q", got)
 	}
-	if err := Open(t.Context(), badBin, "atlas:%12"); err == nil || !strings.Contains(err.Error(), "no such host") {
+	if _, err := Open(t.Context(), badBin, "atlas:%12"); err == nil || !strings.Contains(err.Error(), "no such host") {
 		t.Fatalf("expected stderr in error, got %v", err)
 	}
-	if err := Open(t.Context(), filepath.Join(dir, "missing"), "x:%1"); !errors.Is(err, ErrBinaryNotFound) {
+	if _, err := Open(t.Context(), filepath.Join(dir, "missing"), "x:%1"); !errors.Is(err, ErrBinaryNotFound) {
 		t.Fatalf("expected ErrBinaryNotFound, got %v", err)
 	}
 }

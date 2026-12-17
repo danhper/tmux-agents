@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -221,10 +222,10 @@ func TestRemotePaneIDsDoNotCollideWithLocal(t *testing.T) {
 
 type openCall struct{ bin, target string }
 
-func openRecorder(calls *[]openCall, err error) OpenRemoteFunc {
-	return func(_ context.Context, bin, target string) error {
+func openRecorder(calls *[]openCall, winID string, err error) OpenRemoteFunc {
+	return func(_ context.Context, bin, target string) (string, error) {
 		*calls = append(*calls, openCall{bin, target})
-		return err
+		return winID, err
 	}
 }
 
@@ -249,13 +250,25 @@ func selectRemote(m *Model, host string) {
 	}
 }
 
-func TestEnterOnRemoteRowRunsTelepane(t *testing.T) {
+func TestEnterOnRemoteRowRunsTelepaneAndFocusesPane(t *testing.T) {
+	sep := "\x1f"
 	m := remoteTestModel(t, standardTelepaneDir(t))
 	loadRemote(t, m)
-	runner := &recordingTmuxRunner{responses: map[string]string{"show-option -gv @sidebar_telepane_bin": "/opt/bin/telepane"}}
+	m.SelfPaneID = "%20"
+	runner := &recordingTmuxRunner{responses: map[string]string{
+		"show-option -gv @sidebar_telepane_bin": "/opt/bin/telepane",
+		"list-clients":                          strings.Join([]string{"/dev/pts/0", "1001", "$0", "main", "100", "attached,focused,UTF-8"}, sep),
+		"display-message -p -t %20":             "$0" + sep + "main",
+		"list-panes -a": strings.Join([]string{
+			strings.Join([]string{"main", "@7", "atlas", "1", "%20", "1", "3002", "tmux-agents", "/home/d", "", "0", "sidebar", "3002", "1", "atlas:%12", "0", "0"}, sep),
+			strings.Join([]string{"main", "@7", "atlas", "1", "%19", "0", "3001", "telepane", "/home/d", "", "0", "", "", "1", "atlas:%12", "0", "1"}, sep),
+			strings.Join([]string{"main", "@8", "oldbox", "0", "%22", "1", "3004", "tmux-agents", "/home/d", "", "0", "sidebar", "3004", "1", "oldbox:%3", "1", "0"}, sep),
+			strings.Join([]string{"main", "@8", "oldbox", "0", "%21", "0", "3003", "telepane", "/home/d", "", "0", "", "", "1", "oldbox:%3", "1", "1"}, sep),
+		}, "\n"),
+	}}
 	m.Tmux = &tmux.Client{Runner: runner, Getenv: func(string) string { return "" }}
 	var calls []openCall
-	m.OpenRemote = openRecorder(&calls, nil)
+	m.OpenRemote = openRecorder(&calls, "@7", nil)
 
 	selectRemote(m, "atlas")
 	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -263,15 +276,22 @@ func TestEnterOnRemoteRowRunsTelepane(t *testing.T) {
 	if len(calls) != 1 || calls[0].bin != "/opt/bin/telepane" || calls[0].target != "atlas:%12" {
 		t.Fatalf("calls: %+v", calls)
 	}
-	for _, c := range runner.calls {
-		if c[0] == "switch-client" || c[0] == "select-window" || c[0] == "select-pane" {
-			t.Fatalf("remote Enter must not touch local focus: %v", c)
-		}
+	wantTail := [][]string{
+		{"select-window", "-t", "$0:@7"},
+		{"select-pane", "-t", "%19"},
+	}
+	if len(runner.calls) < 2 || !slices.Equal(runner.calls[len(runner.calls)-2], wantTail[0]) || !slices.Equal(runner.calls[len(runner.calls)-1], wantTail[1]) {
+		t.Fatalf("expected select-window @7 and select-pane %%19, got calls: %v", runner.calls)
+	}
+	if m.lastActivePaneID != "%19" {
+		t.Fatalf("lastActivePaneID = %q, want %%19", m.lastActivePaneID)
 	}
 
-	// Default binary when the option is unset; a mouse click does the same.
-	runner.responses = nil
+	// Default binary when the option is unset; a mouse click also focuses the telepane pane.
+	delete(runner.responses, "show-option -gv @sidebar_telepane_bin")
+	runner.calls = nil
 	calls = nil
+	m.OpenRemote = openRecorder(&calls, "@8", nil)
 	_ = m.RenderString()
 	var y int
 	for _, h := range m.paneHits {
@@ -284,6 +304,13 @@ func TestEnterOnRemoteRowRunsTelepane(t *testing.T) {
 	if len(calls) != 1 || calls[0].bin != "telepane" || calls[0].target != "oldbox:%3" {
 		t.Fatalf("click calls: %+v", calls)
 	}
+	wantClickTail := [][]string{
+		{"select-window", "-t", "$0:@8"},
+		{"select-pane", "-t", "%21"},
+	}
+	if len(runner.calls) < 2 || !slices.Equal(runner.calls[len(runner.calls)-2], wantClickTail[0]) || !slices.Equal(runner.calls[len(runner.calls)-1], wantClickTail[1]) {
+		t.Fatalf("expected click select-window @8 and select-pane %%21, got calls: %v", runner.calls)
+	}
 }
 
 func TestRemoteOpenFailureShowsNoticeAndClearsIt(t *testing.T) {
@@ -291,12 +318,15 @@ func TestRemoteOpenFailureShowsNoticeAndClearsIt(t *testing.T) {
 	loadRemote(t, m)
 	selectRemote(m, "atlas")
 	var calls []openCall
-	m.OpenRemote = openRecorder(&calls, errors.New("telepane: host unreachable"))
+	m.OpenRemote = openRecorder(&calls, "", errors.New("telepane: host unreachable"))
 	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	msg := cmd()
 	_, tick := m.Update(msg)
 	if !strings.Contains(ansi.Strip(m.RenderString()), "host unreachable") {
 		t.Fatalf("notice not shown:\n%s", ansi.Strip(m.RenderString()))
+	}
+	if !m.sidebarFocused {
+		t.Fatal("expected sidebarFocused restored on remote open failure")
 	}
 	if tick == nil {
 		t.Fatal("expected a timer to clear the notice")
@@ -307,7 +337,7 @@ func TestRemoteOpenFailureShowsNoticeAndClearsIt(t *testing.T) {
 	}
 
 	// A missing binary points at the tmux option.
-	m.OpenRemote = openRecorder(&calls, remote.ErrBinaryNotFound)
+	m.OpenRemote = openRecorder(&calls, "", remote.ErrBinaryNotFound)
 	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m.Update(cmd())
 	if !strings.Contains(m.notice, "not found") || !strings.Contains(m.notice, "@sidebar_telepane_bin") {

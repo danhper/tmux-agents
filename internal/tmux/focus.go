@@ -284,3 +284,86 @@ func (c *Client) switchClient(ctx context.Context, clientTTY, session string) er
 	_, err := c.Runner.Run(ctx, args...)
 	return err
 }
+
+// FocusTelepaneWindow focuses the non-sidebar pane inside the local tmux window
+// hosting a remote telepane target. windowID is the window returned by
+// `telepane open --print` (optional when target matches @telepane_target);
+// target is "host:pane". It returns the focused pane ID when resolved.
+func (c *Client) FocusTelepaneWindow(ctx context.Context, windowID, target, sourcePaneID, sourceClient string) (string, error) {
+	windowID = strings.TrimSpace(windowID)
+	target = strings.TrimSpace(target)
+
+	panes, err := c.ListPanes(ctx)
+	if err == nil {
+		if pane, ok := findTelepanePane(panes, windowID, target); ok {
+			err := c.FocusPaneWithOptions(ctx, FocusOptions{
+				SessionName:  pane.SessionName,
+				WindowID:     pane.WindowID,
+				PaneID:       pane.PaneID,
+				SourcePaneID: sourcePaneID,
+				SourceClient: sourceClient,
+			})
+			return pane.PaneID, err
+		}
+		if windowID != "" {
+			for _, lp := range panes {
+				if lp.WindowID == windowID {
+					return "", c.FocusPaneWithOptions(ctx, FocusOptions{
+						SessionName:  lp.SessionName,
+						WindowID:     lp.WindowID,
+						SourcePaneID: sourcePaneID,
+						SourceClient: sourceClient,
+					})
+				}
+			}
+		}
+	}
+	if windowID != "" {
+		return "", c.FocusPaneWithOptions(ctx, FocusOptions{
+			WindowID:     windowID,
+			SourcePaneID: sourcePaneID,
+			SourceClient: sourceClient,
+		})
+	}
+	return "", nil
+}
+
+func findTelepanePane(panes []LivePane, windowID, target string) (LivePane, bool) {
+	pick := func(match func(LivePane) bool) (LivePane, bool) {
+		var best LivePane
+		bestScore := -1
+		for _, lp := range panes {
+			if lp.IsSidebar() || lp.SidebarPID > 0 || lp.Dead || lp.CurrentCommand == "tmux-agents" {
+				continue
+			}
+			if !match(lp) {
+				continue
+			}
+			score := 0
+			if lp.CurrentCommand == "telepane" {
+				score += 4
+			}
+			if target != "" && lp.TelepaneTarget == target {
+				score += 2
+			}
+			if lp.PaneActive {
+				score++
+			}
+			if score > bestScore {
+				best = lp
+				bestScore = score
+			}
+		}
+		return best, bestScore >= 0
+	}
+
+	if windowID != "" {
+		if lp, ok := pick(func(lp LivePane) bool { return lp.WindowID == windowID }); ok {
+			return lp, true
+		}
+	}
+	if target != "" {
+		return pick(func(lp LivePane) bool { return lp.TelepaneTarget == target })
+	}
+	return LivePane{}, false
+}
