@@ -101,6 +101,13 @@ set -g @sidebar_telepane_bin '/path/to/telepane'
 set -g @sidebar_jump_remote_panes off
 ```
 
+When telepane is available (`@sidebar_telepane_bin`, else `telepane` on PATH), desktop notifications are sent with `telepane notify`, so they appear on whichever of your machines you used most recently instead of the machine the agent runs on. If telepane is missing, cannot be reached or fails, the notification falls back to a local one, exactly as before. The existing cooldown and event filters still apply.
+
+```tmux
+# Route notifications through telepane when it is set up (default: on)
+set -g @sidebar_notifications_via_telepane off
+```
+
 If the binary is missing or the command fails, the error is shown briefly in the sidebar footer.
 
 ## Configuration

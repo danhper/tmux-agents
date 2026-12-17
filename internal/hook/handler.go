@@ -336,7 +336,15 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		}
 	}
 
-	var notifyTitle, notifyBody string
+	var notifyTitle, notifyBody, notifyKey string
+	// shouldNotify wraps notify.ShouldNotify and remembers a stable dedup key for telepane.
+	shouldNotify := func(cfg notify.Config, p *state.PaneState, eventKey, fp string, now int64) bool {
+		if !notify.ShouldNotify(cfg, p, eventKey, fp, now) {
+			return false
+		}
+		notifyKey = eventKey + ":" + fp
+		return true
+	}
 	updated, err := env.Store.UpdatePane(paneID, func(p *state.PaneState) {
 		if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop {
 			updateMeta(p, ev, resolvedCwd, claudeCfgDir, codexHome)
@@ -408,7 +416,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			p.Attention = true
 			p.WaitReason = ev.WaitReason
 			fp := ev.WaitReason
-			if notify.ShouldNotify(notifyCfg, p, "notification", fp, now) {
+			if shouldNotify(notifyCfg, p, "notification", fp, now) {
 				notifyTitle = notificationTitle(p, "Needs attention")
 				notifyBody = FormatWaitReason(ev.WaitReason)
 			}
@@ -443,7 +451,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 				p.PendingWorktreeRemove = false
 			}
 			fp := p.SessionID + ":" + p.NotificationRunID
-			if notify.ShouldNotify(notifyCfg, p, "stop", fp, now) {
+			if shouldNotify(notifyCfg, p, "stop", fp, now) {
 				notifyTitle = notificationTitle(p, "Finished")
 				if msg != "" {
 					notifyBody = truncateRunes(compactText(msg), 120)
@@ -462,7 +470,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			if p.WaitReason == "" {
 				p.WaitReason = "error"
 			}
-			if notify.ShouldNotify(notifyCfg, p, "stop_failure", p.WaitReason, now) {
+			if shouldNotify(notifyCfg, p, "stop_failure", p.WaitReason, now) {
 				notifyTitle = notificationTitle(p, "Error")
 				notifyBody = p.WaitReason
 			}
@@ -471,7 +479,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			p.Status = state.StatusWaiting
 			p.Attention = true
 			p.WaitReason = "permission_denied"
-			if notify.ShouldNotify(notifyCfg, p, "permission_denied", "permission_denied", now) {
+			if shouldNotify(notifyCfg, p, "permission_denied", "permission_denied", now) {
 				notifyTitle = notificationTitle(p, "Permission denied")
 				notifyBody = "Tool call denied"
 			}
@@ -516,7 +524,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		case adapter.EventTaskCompleted:
 			resumeFromWaiting(p, now)
 			fp := ev.TaskID + ":" + ev.TaskSubject
-			if notify.ShouldNotify(notifyCfg, p, "task_completed", fp, now) {
+			if shouldNotify(notifyCfg, p, "task_completed", fp, now) {
 				notifyTitle = notificationTitle(p, "Task completed")
 				if ev.TaskSubject != "" {
 					notifyBody = ev.TaskSubject
@@ -544,7 +552,11 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 	})
 
 	if err == nil && updated != nil && notifyTitle != "" && env.Notifier != nil {
-		_ = env.Notifier.Send(ctx, notifyTitle, notifyBody)
+		if es, ok := env.Notifier.(notify.EventSender); ok {
+			_ = es.SendEvent(ctx, notify.Message{Title: notifyTitle, Body: notifyBody, Pane: paneID, Key: notifyKey})
+		} else {
+			_ = env.Notifier.Send(ctx, notifyTitle, notifyBody)
+		}
 	}
 }
 

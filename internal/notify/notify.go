@@ -102,3 +102,79 @@ func ShouldNotify(cfg Config, ps *state.PaneState, eventKey, fingerprint string,
 	}
 	return true
 }
+
+// Message is a notification plus the identity telepane needs to deduplicate it.
+type Message struct {
+	Title, Body string
+	Pane        string // tmux pane id, e.g. %3
+	Key         string // stable per event+fingerprint; the pane is prefixed by the sender
+}
+
+// EventSender is an optional Sender extension that receives pane and dedup key.
+type EventSender interface {
+	Sender
+	SendEvent(ctx context.Context, m Message) error
+}
+
+const telepaneTimeout = 4 * time.Second
+
+// TelepaneSender delivers through `telepane notify` so the notification shows on
+// the machine the user used last, and falls back to Fallback on any failure.
+type TelepaneSender struct {
+	Bin      string
+	Fallback Sender
+	// Run executes bin with args; nil means os/exec.
+	Run func(ctx context.Context, bin string, args ...string) error
+}
+
+// Send notifies without pane information.
+func (t TelepaneSender) Send(ctx context.Context, title, body string) error {
+	return t.SendEvent(ctx, Message{Title: title, Body: body})
+}
+
+// SendEvent runs telepane notify and falls back to the local sender if it fails.
+func (t TelepaneSender) SendEvent(ctx context.Context, m Message) error {
+	args := []string{"notify"}
+	if m.Pane != "" {
+		args = append(args, "--pane", m.Pane)
+		if m.Key != "" {
+			args = append(args, "--key", m.Pane+":"+m.Key)
+		}
+	}
+	args = append(args, "--title", m.Title)
+	if m.Body != "" {
+		args = append(args, "--", m.Body)
+	}
+	tctx, cancel := context.WithTimeout(ctx, telepaneTimeout)
+	defer cancel()
+	run := t.Run
+	if run == nil {
+		run = func(ctx context.Context, bin string, args ...string) error {
+			return exec.CommandContext(ctx, bin, args...).Run()
+		}
+	}
+	if err := run(tctx, t.Bin, args...); err != nil {
+		if t.Fallback == nil {
+			return err
+		}
+		return t.Fallback.Send(ctx, m.Title, m.Body)
+	}
+	return nil
+}
+
+// NewSender picks TelepaneSender when the telepane binary resolves and
+// @sidebar_notifications_via_telepane is not off; otherwise OSSender.
+func NewSender(opts map[string]string, defaultBin string, lookPath func(string) (string, error)) Sender {
+	switch strings.ToLower(strings.TrimSpace(opts[tmux.OptSidebarNotificationsViaTelepane])) {
+	case "off", "false", "0":
+		return OSSender{}
+	}
+	bin := strings.TrimSpace(opts[tmux.OptSidebarTelepaneBin])
+	if bin == "" {
+		bin = defaultBin
+	}
+	if _, err := lookPath(bin); err != nil {
+		return OSSender{}
+	}
+	return TelepaneSender{Bin: bin, Fallback: OSSender{}}
+}

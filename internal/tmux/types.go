@@ -40,6 +40,8 @@ const (
 
 	OptSidebarNotifications       = "@sidebar_notifications"
 	OptSidebarNotificationsEvents = "@sidebar_notifications_events"
+	// OptSidebarNotificationsViaTelepane routes notifications through telepane when it is set up (default on).
+	OptSidebarNotificationsViaTelepane = "@sidebar_notifications_via_telepane"
 
 	RoleSidebar = "sidebar"
 )
