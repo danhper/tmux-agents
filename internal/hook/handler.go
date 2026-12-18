@@ -21,9 +21,12 @@ import (
 
 // Env bundles dependencies for executing a hook invocation (easily mocked in tests).
 type Env struct {
-	Store        *state.Store
-	Tmux         *tmux.Client
-	Notifier     notify.Sender
+	Store    *state.Store
+	Tmux     *tmux.Client
+	Notifier notify.Sender
+	// NewNotifier builds a Sender from tmux global options when Notifier is nil,
+	// called lazily only when a hook actually emits a notification.
+	NewNotifier  func(opts map[string]string) notify.Sender
 	NotifyConfig *notify.Config
 	Getenv       func(string) string
 	Now          func() time.Time
@@ -98,7 +101,36 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 		return nil
 	}
 
-	notifyCfg := loadNotifyConfig(ctx, env)
+	var notifyCfg notify.Config
+	var globalOpts map[string]string
+	var optsLoaded bool
+	loadOpts := func() map[string]string {
+		if !optsLoaded {
+			optsLoaded = true
+			if env.Tmux != nil {
+				globalOpts = env.Tmux.GlobalOptions(ctx)
+			}
+		}
+		return globalOpts
+	}
+	if canNotify(ev) {
+		if env.NotifyConfig != nil {
+			notifyCfg = *env.NotifyConfig
+		} else if env.Tmux != nil {
+			notifyCfg = notify.ConfigFromOptions(loadOpts())
+		}
+	}
+	var resolvedNotifier notify.Sender
+	resolveNotifier := func() notify.Sender {
+		if env.Notifier != nil {
+			return env.Notifier
+		}
+		if resolvedNotifier == nil && env.NewNotifier != nil {
+			resolvedNotifier = env.NewNotifier(loadOpts())
+		}
+		return resolvedNotifier
+	}
+
 	claudeCfgDir := ""
 	codexHome := ""
 	if ad.Agent() == state.AgentClaude {
@@ -108,7 +140,7 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 	}
 
 	for _, paneID := range targetPanes {
-		applyEvent(ctx, env, paneID, ev, claudeCfgDir, codexHome, notifyCfg)
+		applyEvent(ctx, env, paneID, ev, claudeCfgDir, codexHome, notifyCfg, resolveNotifier)
 	}
 
 	writeAgyOK()
@@ -118,14 +150,15 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 	return nil
 }
 
-func loadNotifyConfig(ctx context.Context, env Env) notify.Config {
-	if env.NotifyConfig != nil {
-		return *env.NotifyConfig
+func canNotify(ev *adapter.AgentEvent) bool {
+	switch ev.Kind {
+	case adapter.EventNotification:
+		return !ev.MetaOnly
+	case adapter.EventStop, adapter.EventStopFailure, adapter.EventPermissionDenied, adapter.EventTaskCompleted:
+		return true
+	default:
+		return false
 	}
-	if env.Tmux == nil {
-		return notify.Config{Enabled: false}
-	}
-	return notify.ConfigFromOptions(env.Tmux.GlobalOptions(ctx))
 }
 
 func resolveTargetPanes(ctx context.Context, env Env, agent state.AgentType, sessionID string) []string {
@@ -192,7 +225,7 @@ func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string
 	return nil, false
 }
 
-func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEvent, claudeCfgDir, codexHome string, notifyCfg notify.Config) {
+func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEvent, claudeCfgDir, codexHome string, notifyCfg notify.Config, resolveNotifier func() notify.Sender) {
 	now := env.Now().Unix()
 
 	switch ev.Kind {
@@ -551,11 +584,13 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		}
 	})
 
-	if err == nil && updated != nil && notifyTitle != "" && env.Notifier != nil {
-		if es, ok := env.Notifier.(notify.EventSender); ok {
-			_ = es.SendEvent(ctx, notify.Message{Title: notifyTitle, Body: notifyBody, Pane: paneID, Key: notifyKey})
-		} else {
-			_ = env.Notifier.Send(ctx, notifyTitle, notifyBody)
+	if err == nil && updated != nil && notifyTitle != "" {
+		if sender := resolveNotifier(); sender != nil {
+			if es, ok := sender.(notify.EventSender); ok {
+				_ = es.SendEvent(ctx, notify.Message{Title: notifyTitle, Body: notifyBody, Pane: paneID, Key: notifyKey})
+			} else {
+				_ = sender.Send(ctx, notifyTitle, notifyBody)
+			}
 		}
 	}
 }

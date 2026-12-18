@@ -216,13 +216,14 @@ func newHookCmd(streams IO) *cobra.Command {
 		Short: "Process a coding agent hook payload from stdin",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			tc := tmux.NewClient()
 			return hook.Run(cmd.Context(), hook.Env{
-				Tmux:     tc,
-				Notifier: notify.NewSender(tc.GlobalOptions(cmd.Context()), remote.DefaultBin, exec.LookPath),
-				Getenv:   streams.Getenv,
-				Stdin:    streams.In,
-				Stdout:   streams.Out,
+				Tmux: tmux.NewClient(),
+				NewNotifier: func(opts map[string]string) notify.Sender {
+					return notify.NewSender(opts, remote.DefaultBin, exec.LookPath)
+				},
+				Getenv: streams.Getenv,
+				Stdin:  streams.In,
+				Stdout: streams.Out,
 			}, args[0], args[1])
 		},
 	}
