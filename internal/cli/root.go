@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/hook"
 	"github.com/danhper/tmux-agents/internal/notify"
 	"github.com/danhper/tmux-agents/internal/proc"
+	"github.com/danhper/tmux-agents/internal/remote"
 	"github.com/danhper/tmux-agents/internal/setup"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/tmux"
@@ -216,8 +218,10 @@ func newHookCmd(streams IO) *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return hook.Run(cmd.Context(), hook.Env{
-				Tmux:      tmux.NewClient(),
-				Notifier:  notify.OSSender{},
+				Tmux: tmux.NewClient(),
+				NewNotifier: func(opts map[string]string) notify.Sender {
+					return notify.NewSender(opts, remote.DefaultBin, exec.LookPath)
+				},
 				Getenv:    streams.Getenv,
 				Ancestors: proc.ReadAncestors,
 				Stdin:     streams.In,
@@ -232,7 +236,7 @@ func newSetupCmd(streams IO) *cobra.Command {
 	var binaryFlag string
 
 	cmd := &cobra.Command{
-		Use:   "setup [claude|codex|cursor|agy|opencode|codex-daemon]",
+		Use:   "setup [claude|codex|cursor|agy|opencode|codex-daemon|telepane]",
 		Short: "Print or install hook configuration for supported agents",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
@@ -257,6 +261,32 @@ func newSetupCmd(streams IO) *cobra.Command {
 				fmt.Fprintf(streams.Out, "Enabled Codex daemon pane mapping in %s. Restart Codex clients to apply it.\n", path)
 				return nil
 			}
+			if target == "telepane" {
+				if !installFlag {
+					fmt.Fprintln(streams.Out, setup.TelepaneInventoryBlock())
+					fmt.Fprintln(streams.Out, strings.TrimRight(setup.TelepaneMirrorBlock(opts), "\n"))
+					return nil
+				}
+				res, err := setup.InstallTelepane(opts)
+				if err != nil {
+					return err
+				}
+				if res.AddedInventory {
+					fmt.Fprintf(streams.Out, "Added [inventory] to %s so telepane publishes %s\n", res.Path, tmux.OptPaneRole)
+				}
+				if res.AddedMirror {
+					fmt.Fprintf(streams.Out, "Added the %s mirror to %s\n", setup.TelepaneMirrorName, res.Path)
+				}
+				if res.ManualInventory {
+					fmt.Fprintf(streams.Out, "%s has an [inventory] table that does not publish %s: add %q to its options, or this machine's sidebar panes are listed as shells on your other machines\n", res.Path, tmux.OptPaneRole, tmux.OptPaneRole)
+				}
+				if !res.Changed() {
+					fmt.Fprintf(streams.Out, "%s already has what tmux-agents needs; nothing changed\n", res.Path)
+					return nil
+				}
+				fmt.Fprintln(streams.Out, "Next: run `telepane service restart` so telepane picks up the change, on every machine you want to see here.")
+				return nil
+			}
 			if installFlag {
 				path, err := setup.Install(target, opts)
 				if err != nil {
@@ -273,7 +303,7 @@ func newSetupCmd(streams IO) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&installFlag, "install", false, "Merge hooks directly into the agent's config file (creates .bak backup)")
+	cmd.Flags().BoolVar(&installFlag, "install", false, "Merge hooks directly into the agent's config file (creates .bak backup); for telepane, add the mirror and the published pane role to its config")
 	cmd.Flags().StringVar(&binaryFlag, "binary", "", "Binary path/command to write into hook entries (default: tmux-agents)")
 	return cmd
 }
@@ -402,6 +432,12 @@ func newJumpCmd(streams IO) *cobra.Command {
 				return err
 			}
 			opts := tc.GlobalOptions(ctx)
+			if agents, others, _, err := remote.LoadAll(remote.Dir(streams.Getenv)); err == nil {
+				if added := tui.RemoteJumpItems(agents, others, opts); len(added) > 0 {
+					items = append(items, added...)
+					tui.SortJumpItems(items)
+				}
+			}
 			model := tui.NewJumpModel(items, opts)
 			prog := tea.NewProgram(model)
 			if _, err := prog.Run(); err != nil {
@@ -411,6 +447,16 @@ func newJumpCmd(streams IO) *cobra.Command {
 				sourcePane := strings.TrimSpace(paneFlag)
 				if sourcePane == "" {
 					sourcePane = strings.TrimSpace(streams.Getenv("TMUX_PANE"))
+				}
+				if model.Chosen.Host != "" {
+					bin := strings.TrimSpace(opts[tmux.OptSidebarTelepaneBin])
+					target := model.Chosen.Target()
+					windowID, err := remote.Open(ctx, bin, target)
+					if err != nil {
+						return err
+					}
+					_, err = tc.FocusTelepaneWindow(ctx, windowID, target, sourcePane, strings.TrimSpace(clientFlag))
+					return err
 				}
 				return tc.FocusPaneWithOptions(ctx, tmux.FocusOptions{
 					SessionName:  model.Chosen.SessionName,

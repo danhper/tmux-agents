@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -108,5 +110,45 @@ func TestCLISelfUpdateDryRun(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected %q in dry-run output:\n%s", want, got)
 		}
+	}
+}
+
+func TestCLISetupTelepane(t *testing.T) {
+	cfgDir := t.TempDir()
+	env := map[string]string{
+		"XDG_RUNTIME_DIR": "/run/user/1000",
+		"XDG_CONFIG_HOME": cfgDir,
+		"TELEPANE_CONFIG": "",
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := NewRootCmd(IO{In: strings.NewReader(""), Out: &out, ErrOut: &bytes.Buffer{}, Getenv: func(k string) string { return env[k] }})
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("cmd %v: %v", args, err)
+		}
+		return out.String()
+	}
+
+	printed := run("setup", "telepane")
+	if !strings.Contains(printed, "[[mirror]]") || !strings.Contains(printed, `path = "/run/user/1000/tmux-agents"`) ||
+		!strings.Contains(printed, "[inventory]\noptions = [\"@pane_role\"]") {
+		t.Fatalf("unexpected block:\n%s", printed)
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, "telepane", "config.toml")); err == nil {
+		t.Fatal("printing must not write the config")
+	}
+
+	out := run("setup", "telepane", "--install")
+	if !strings.Contains(out, "telepane service restart") {
+		t.Fatalf("missing next step:\n%s", out)
+	}
+	data, err := os.ReadFile(filepath.Join(cfgDir, "telepane", "config.toml"))
+	if err != nil || !strings.Contains(string(data), `name = "tmux-agents"`) || !strings.Contains(string(data), `options = ["@pane_role"]`) {
+		t.Fatalf("config not written: %v %s", err, data)
+	}
+	if again := run("setup", "telepane", "--install"); !strings.Contains(again, "nothing changed") {
+		t.Fatalf("second install should be a no-op:\n%s", again)
 	}
 }

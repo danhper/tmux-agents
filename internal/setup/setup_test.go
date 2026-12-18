@@ -208,3 +208,133 @@ func TestInstallReplacesStaleBinaryAndDeduplicates(t *testing.T) {
 		}
 	}
 }
+
+func telepaneOpts(t *testing.T) (Options, string) {
+	t.Helper()
+	home := t.TempDir()
+	env := map[string]string{
+		"XDG_RUNTIME_DIR": "/run/user/1000",
+		"XDG_CONFIG_HOME": filepath.Join(home, "cfg"),
+	}
+	return Options{HomeDir: home, Getenv: func(k string) string { return env[k] }}, filepath.Join(home, "cfg", "telepane", "config.toml")
+}
+
+func TestTelepaneMirrorBlock(t *testing.T) {
+	opts, _ := telepaneOpts(t)
+	want := "[[mirror]]\nname = \"tmux-agents\"\npath = \"/run/user/1000/tmux-agents\"\ninclude = [\"*/panes/*.json\", \"*/activity/*.jsonl\"]\n"
+	if got := TelepaneMirrorBlock(opts); got != want {
+		t.Fatalf("block:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestTelepaneConfigPathPrecedence(t *testing.T) {
+	opts := Options{HomeDir: "/h", Getenv: func(k string) string {
+		return map[string]string{"TELEPANE_CONFIG": "/x/t.toml", "XDG_CONFIG_HOME": "/xdg"}[k]
+	}}
+	if got := TelepaneConfigPath(opts); got != "/x/t.toml" {
+		t.Fatalf("override: %s", got)
+	}
+	opts.Getenv = func(k string) string { return map[string]string{"XDG_CONFIG_HOME": "/xdg"}[k] }
+	if got := TelepaneConfigPath(opts); got != "/xdg/telepane/config.toml" {
+		t.Fatalf("xdg: %s", got)
+	}
+	opts.Getenv = func(string) string { return "" }
+	if got := TelepaneConfigPath(opts); got != "/h/.config/telepane/config.toml" {
+		t.Fatalf("home: %s", got)
+	}
+}
+
+func TestInstallTelepaneCreatesAndIsIdempotent(t *testing.T) {
+	opts, cfg := telepaneOpts(t)
+	res, err := InstallTelepane(opts)
+	if err != nil || !res.AddedMirror || !res.AddedInventory || res.ManualInventory || res.Path != cfg {
+		t.Fatalf("first install: %+v %v", res, err)
+	}
+	data, _ := os.ReadFile(cfg)
+	if want := TelepaneInventoryBlock() + "\n" + TelepaneMirrorBlock(opts); string(data) != want {
+		t.Fatalf("created file:\n%s\nwant:\n%s", data, want)
+	}
+	if _, err := os.Stat(cfg + ".bak"); err == nil {
+		t.Fatal("no .bak expected for a new file")
+	}
+	res, err = InstallTelepane(opts)
+	if err != nil || res.Changed() || res.ManualInventory {
+		t.Fatalf("second install: %+v %v", res, err)
+	}
+	if again, _ := os.ReadFile(cfg); string(again) != string(data) {
+		t.Fatalf("file changed on second install:\n%s", again)
+	}
+}
+
+func TestTelepaneInventoryBlock(t *testing.T) {
+	if got, want := TelepaneInventoryBlock(), "[inventory]\noptions = [\"@pane_role\"]\n"; got != want {
+		t.Fatalf("block:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func seedTelepaneConfig(t *testing.T, cfg, seed string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstallTelepanePreservesExistingContent(t *testing.T) {
+	opts, cfg := telepaneOpts(t)
+	seed := "# my telepane\nlisten = \"0.0.0.0:29808\"\n\n[[mirror]]\nname = \"notes\"\npath = \"/home/u/notes\"\ninclude = [\"*.md\"]"
+	seedTelepaneConfig(t, cfg, seed)
+	if res, err := InstallTelepane(opts); err != nil || !res.AddedMirror || !res.AddedInventory {
+		t.Fatalf("install: %+v %v", res, err)
+	}
+	got, _ := os.ReadFile(cfg)
+	if want := seed + "\n\n" + TelepaneInventoryBlock() + "\n" + TelepaneMirrorBlock(opts); string(got) != want {
+		t.Fatalf("existing content not preserved:\n%s", got)
+	}
+	bak, err := os.ReadFile(cfg + ".bak")
+	if err != nil || string(bak) != seed {
+		t.Fatalf("bad backup: %v %q", err, bak)
+	}
+}
+
+// A config written by an earlier version has the mirror and no [inventory] table.
+func TestInstallTelepaneAddsInventoryToAnOlderConfig(t *testing.T) {
+	opts, cfg := telepaneOpts(t)
+	seed := TelepaneMirrorBlock(opts)
+	seedTelepaneConfig(t, cfg, seed)
+	res, err := InstallTelepane(opts)
+	if err != nil || res.AddedMirror || !res.AddedInventory || res.ManualInventory {
+		t.Fatalf("install: %+v %v", res, err)
+	}
+	got, _ := os.ReadFile(cfg)
+	if want := seed + "\n" + TelepaneInventoryBlock(); string(got) != want {
+		t.Fatalf("file:\n%s\nwant:\n%s", got, want)
+	}
+	if res, err = InstallTelepane(opts); err != nil || res.Changed() {
+		t.Fatalf("second install: %+v %v", res, err)
+	}
+}
+
+func TestInstallTelepaneLeavesAnExistingInventoryTableAlone(t *testing.T) {
+	opts, cfg := telepaneOpts(t)
+	for name, tc := range map[string]struct {
+		inventory string
+		manual    bool
+	}{
+		"publishes the role":      {"[inventory]\noptions = [\"@other\", \"@pane_role\"]\n", false},
+		"publishes other options": {"[inventory]\noptions = [\"@other\"]\n", true},
+		"has no options":          {"[inventory]\n", true},
+	} {
+		seed := tc.inventory + "\n" + TelepaneMirrorBlock(opts)
+		seedTelepaneConfig(t, cfg, seed)
+		res, err := InstallTelepane(opts)
+		if err != nil || res.Changed() || res.ManualInventory != tc.manual {
+			t.Errorf("%s: %+v %v", name, res, err)
+		}
+		if got, _ := os.ReadFile(cfg); string(got) != seed {
+			t.Errorf("%s: file changed:\n%s", name, got)
+		}
+	}
+}

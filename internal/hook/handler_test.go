@@ -476,6 +476,97 @@ func TestOpenCodeWaitingClearedByActivityLog(t *testing.T) {
 	}
 }
 
+type countingOptsRunner struct {
+	out   string
+	calls int
+}
+
+func (r *countingOptsRunner) Run(_ context.Context, args ...string) (string, error) {
+	if len(args) >= 2 && args[0] == "show-options" && args[1] == "-g" {
+		r.calls++
+		return r.out, nil
+	}
+	return "", nil
+}
+
+func TestNotifyOptionsAndSenderResolvedLazily(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &countingOptsRunner{
+		out: "@sidebar_notifications on\n@sidebar_telepane_bin /opt/telepane\n",
+	}
+	tc := &tmux.Client{Runner: runner}
+	notif := &fakeNotifier{}
+	var newNotifierCalls int
+	var lastOpts map[string]string
+	now := int64(9000)
+
+	run := func(pane, ev, body string) {
+		t.Helper()
+		envMap := map[string]string{}
+		if pane != "" {
+			envMap["TMUX_PANE"] = pane
+		}
+		if err := Run(context.Background(), Env{
+			Store: store,
+			Tmux:  tc,
+			NewNotifier: func(opts map[string]string) notify.Sender {
+				newNotifierCalls++
+				lastOpts = opts
+				return notif
+			},
+			Getenv: func(k string) string { return envMap[k] },
+			Now:    func() time.Time { return time.Unix(now, 0) },
+			Stdin:  strings.NewReader(body),
+		}, "claude", ev); err != nil {
+			t.Fatalf("Run(claude, %s): %v", ev, err)
+		}
+	}
+
+	// Hook outside tmux: no tmux options lookup and no notifier resolution.
+	run("", "stop", `{"cwd":"/repo","session_id":"s1"}`)
+	if runner.calls != 0 || newNotifierCalls != 0 {
+		t.Fatalf("outside tmux: optsCalls=%d newNotifierCalls=%d, want 0/0", runner.calls, newNotifierCalls)
+	}
+
+	// Non-notifying hooks inside tmux: no tmux options lookup and no notifier resolution.
+	run("%7", "user-prompt-submit", `{"cwd":"/repo","session_id":"s1","prompt":"hi"}`)
+	run("%7", "activity-log", `{"cwd":"/repo","session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"}}`)
+	if runner.calls != 0 || newNotifierCalls != 0 {
+		t.Fatalf("non-notifying hooks: optsCalls=%d newNotifierCalls=%d, want 0/0", runner.calls, newNotifierCalls)
+	}
+
+	// Notifying hook: fetches global options once and resolves notifier once with those options.
+	now += 5
+	run("%7", "stop", `{"cwd":"/repo","session_id":"s1","last_assistant_message":"done"}`)
+	if runner.calls != 1 || newNotifierCalls != 1 {
+		t.Fatalf("first stop: optsCalls=%d newNotifierCalls=%d, want 1/1", runner.calls, newNotifierCalls)
+	}
+	if lastOpts[tmux.OptSidebarTelepaneBin] != "/opt/telepane" {
+		t.Fatalf("NewNotifier did not receive fetched options: %v", lastOpts)
+	}
+	if len(notif.sent) != 1 {
+		t.Fatalf("expected 1 notification, got %v", notif.sent)
+	}
+
+	// Suppressed by cooldown: fetches options once, never calls NewNotifier.
+	now += 5
+	run("%7", "stop", `{"cwd":"/repo","session_id":"s1","last_assistant_message":"done"}`)
+	if runner.calls != 2 || newNotifierCalls != 1 {
+		t.Fatalf("cooldown stop: optsCalls=%d newNotifierCalls=%d, want 2/1", runner.calls, newNotifierCalls)
+	}
+
+	// Notifications disabled: fetches options once, never calls NewNotifier.
+	runner.out = "@sidebar_notifications off\n"
+	now += 200
+	run("%7", "stop", `{"cwd":"/repo","session_id":"s1","last_assistant_message":"done"}`)
+	if runner.calls != 3 || newNotifierCalls != 1 {
+		t.Fatalf("disabled stop: optsCalls=%d newNotifierCalls=%d, want 3/1", runner.calls, newNotifierCalls)
+	}
+}
+
 func TestNestedSubprocessAgentHooksAreIgnored(t *testing.T) {
 	store, err := state.Open(t.TempDir())
 	if err != nil {
