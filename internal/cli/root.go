@@ -19,6 +19,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/hook"
 	"github.com/danhper/tmux-agents/internal/notify"
+	"github.com/danhper/tmux-agents/internal/proc"
 	"github.com/danhper/tmux-agents/internal/setup"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/tmux"
@@ -215,11 +216,12 @@ func newHookCmd(streams IO) *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return hook.Run(cmd.Context(), hook.Env{
-				Tmux:     tmux.NewClient(),
-				Notifier: notify.OSSender{},
-				Getenv:   streams.Getenv,
-				Stdin:    streams.In,
-				Stdout:   streams.Out,
+				Tmux:      tmux.NewClient(),
+				Notifier:  notify.OSSender{},
+				Getenv:    streams.Getenv,
+				Ancestors: proc.ReadAncestors,
+				Stdin:     streams.In,
+				Stdout:    streams.Out,
 			}, args[0], args[1])
 		},
 	}

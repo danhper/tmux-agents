@@ -58,6 +58,7 @@ func (Cursor) Parse(eventName string, input map[string]any) *AgentEvent {
 		return &AgentEvent{
 			Kind:      EventSessionEnd,
 			Agent:     state.AgentCursor,
+			SessionID: base.SessionID,
 			EndReason: jsonStr(input, "reason"),
 		}
 	case EventUserPromptSubmit:
