@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/danhper/tmux-agents/internal/notify"
+	"github.com/danhper/tmux-agents/internal/proc"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/tmux"
 )
@@ -472,5 +473,258 @@ func TestOpenCodeWaitingClearedByActivityLog(t *testing.T) {
 	ps, _ = store.ReadPane("%23")
 	if ps == nil || ps.Status != state.StatusRunning || ps.Attention || ps.WaitReason != "" {
 		t.Fatalf("expected waiting state cleared after opencode tool completion, got %+v", ps)
+	}
+}
+
+func TestNestedSubprocessAgentHooksAreIgnored(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	notif := &fakeNotifier{}
+	cfg := notify.ConfigFromOptions(map[string]string{
+		"@sidebar_notifications":        "on",
+		"@sidebar_notifications_events": "all",
+	})
+	now := int64(10000)
+
+	runWithAncestors := func(pane, agent, ev, body string, chain []proc.Entry) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := Run(context.Background(), Env{
+			Store:        store,
+			Notifier:     notif,
+			NotifyConfig: &cfg,
+			Getenv: func(k string) string {
+				if k == "TMUX_PANE" {
+					return pane
+				}
+				return ""
+			},
+			Ancestors: func(int) []proc.Entry { return chain },
+			Now:       func() time.Time { return time.Unix(now, 0) },
+			Stdin:     strings.NewReader(body),
+			Stdout:    &out,
+		}, agent, ev); err != nil {
+			t.Fatalf("Run(%s, %s): %v", agent, ev, err)
+		}
+		return out.String()
+	}
+
+	topClaudeChain := []proc.Entry{
+		{PID: 100, PPID: 1, Comm: "zsh", Args: "-zsh"},
+		{PID: 200, PPID: 100, Comm: "claude", Args: "claude"},
+		{PID: 201, PPID: 200, Comm: "sh", Args: "/bin/sh -c tmux-agents hook claude ..."},
+		{PID: 202, PPID: 201, Comm: "tmux-agents", Args: "tmux-agents hook claude"},
+	}
+	nestedCodexChain := []proc.Entry{
+		{PID: 100, PPID: 1, Comm: "zsh", Args: "-zsh"},
+		{PID: 200, PPID: 100, Comm: "claude", Args: "claude"},
+		{PID: 250, PPID: 200, Comm: "bash", Args: "bash -c codex exec review"},
+		{PID: 300, PPID: 250, Comm: "codex", Args: "codex exec review"},
+		{PID: 301, PPID: 300, Comm: "tmux-agents", Args: "tmux-agents hook codex"},
+	}
+	nestedAgyChain := []proc.Entry{
+		{PID: 100, PPID: 1, Comm: "zsh", Args: "-zsh"},
+		{PID: 200, PPID: 100, Comm: "claude", Args: "claude"},
+		{PID: 250, PPID: 200, Comm: "bash", Args: "bash -c agy ..."},
+		{PID: 300, PPID: 250, Comm: "antigravity", Args: "/opt/homebrew/Caskroom/antigravity-cli/1.5/antigravity"},
+		{PID: 301, PPID: 300, Comm: "tmux-agents", Args: "tmux-agents hook agy"},
+	}
+	nestedClaudeChain := []proc.Entry{
+		{PID: 100, PPID: 1, Comm: "zsh", Args: "-zsh"},
+		{PID: 200, PPID: 100, Comm: "claude", Args: "claude"},
+		{PID: 250, PPID: 200, Comm: "bash", Args: "bash -c claude -p review"},
+		{PID: 300, PPID: 250, Comm: "claude", Args: "claude -p review"},
+		{PID: 301, PPID: 300, Comm: "tmux-agents", Args: "tmux-agents hook claude"},
+	}
+
+	// Top-level Claude starts a turn.
+	runWithAncestors("%5", "claude", "user-prompt-submit", `{"cwd":"/repo","session_id":"claude-1","prompt":"fix auth"}`, topClaudeChain)
+
+	// Subprocess Codex fires lifecycle hooks: must be ignored while honoring stdout contract.
+	runWithAncestors("%5", "codex", "session-start", `{"cwd":"/repo","session_id":"codex-1","source":"startup"}`, nestedCodexChain)
+	runWithAncestors("%5", "codex", "user-prompt-submit", `{"cwd":"/repo","session_id":"codex-1","prompt":"review diff"}`, nestedCodexChain)
+	runWithAncestors("%5", "codex", "activity-log", `{"cwd":"/repo","session_id":"codex-1","tool_name":"Bash","tool_input":{"command":"git diff"}}`, nestedCodexChain)
+	if out := strings.TrimSpace(runWithAncestors("%5", "codex", "stop", `{"cwd":"/repo","session_id":"codex-1","last_assistant_message":"looks good"}`, nestedCodexChain)); out != `{"continue":true}` {
+		t.Fatalf("nested codex stop stdout = %q, want {\"continue\":true}", out)
+	}
+
+	// Subprocess Agy fires stop: must be ignored while still writing `{}`.
+	if out := strings.TrimSpace(runWithAncestors("%5", "agy", "stop", `{"cwd":"/repo","conversationId":"agy-1"}`, nestedAgyChain)); out != "{}" {
+		t.Fatalf("nested agy stop stdout = %q, want {}", out)
+	}
+
+	// Subprocess Claude fires startup, prompt, stop, and session-end: must NOT wipe/delete parent.
+	runWithAncestors("%5", "claude", "session-start", `{"cwd":"/repo","session_id":"claude-sub","source":"startup"}`, nestedClaudeChain)
+	runWithAncestors("%5", "claude", "user-prompt-submit", `{"cwd":"/repo","session_id":"claude-sub","prompt":"inner"}`, nestedClaudeChain)
+	runWithAncestors("%5", "claude", "stop", `{"cwd":"/repo","session_id":"claude-sub","last_assistant_message":"inner done"}`, nestedClaudeChain)
+	runWithAncestors("%5", "claude", "session-end", `{"cwd":"/repo","session_id":"claude-sub"}`, nestedClaudeChain)
+
+	ps, err := store.ReadPane("%5")
+	if err != nil || ps == nil {
+		t.Fatalf("parent pane %%5 should still exist, err=%v", err)
+	}
+	if ps.Agent != state.AgentClaude || ps.SessionID != "claude-1" || ps.Status != state.StatusRunning || ps.Prompt != "fix auth" {
+		t.Fatalf("parent pane corrupted by nested subprocess hooks: %+v", ps)
+	}
+	if len(notif.sent) != 0 {
+		t.Fatalf("expected no notifications from nested subprocess agents, got %v", notif.sent)
+	}
+	if acts, _ := store.ReadActivity("%5"); len(acts) != 1 || !acts[0].TaskReset {
+		t.Fatalf("expected only parent's initial TaskReset activity, got %+v", acts)
+	}
+
+	// Direct wrapper (`node /usr/local/bin/codex` -> `codex`) is NOT nested and updates its own pane.
+	wrappedCodexChain := []proc.Entry{
+		{PID: 500, PPID: 1, Comm: "zsh", Args: "-zsh"},
+		{PID: 501, PPID: 500, Comm: "node", Args: "node /usr/local/bin/codex"},
+		{PID: 502, PPID: 501, Comm: "codex", Args: "codex"},
+		{PID: 503, PPID: 502, Comm: "tmux-agents", Args: "tmux-agents hook codex"},
+	}
+	runWithAncestors("%6", "codex", "user-prompt-submit", `{"cwd":"/repo","session_id":"codex-top","prompt":"top prompt"}`, wrappedCodexChain)
+	ps6, _ := store.ReadPane("%6")
+	if ps6 == nil || ps6.Agent != state.AgentCodex || ps6.SessionID != "codex-top" || ps6.Status != state.StatusRunning {
+		t.Fatalf("wrapped top-level codex should update %%6, got %+v", ps6)
+	}
+}
+
+type listPanesRunner struct {
+	listOut string
+}
+
+func (r listPanesRunner) Run(_ context.Context, args ...string) (string, error) {
+	if len(args) > 0 && args[0] == "list-panes" {
+		return r.listOut, nil
+	}
+	return "", nil
+}
+
+func TestCodexRouteFallbackDropsNestedSubprocess(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.UpdatePane("%5", func(p *state.PaneState) {
+		p.Agent = state.AgentClaude
+		p.SessionID = "claude-1"
+		p.Status = state.StatusRunning
+		p.Prompt = "parent task"
+	})
+
+	// tmux list-panes format: \x1f-separated fields matching tmux.listPanesFormat.
+	// session_name, window_id, window_name, window_active, pane_id, pane_active, pane_pid,
+	// current_command, current_path, title, dead, @pane_role, @sidebar_pid, session_attached,
+	// @telepane_target, window_index, pane_index.
+	paneLine := strings.Join([]string{
+		"main", "@1", "work", "1", "%5", "1", "100",
+		"claude", "/repo", "claude", "0", "", "", "1", "", "0", "0",
+	}, "\x1f") + "\n" + strings.Join([]string{
+		"main", "@2", "codex", "0", "%6", "1", "500",
+		"codex", "/repo", "codex", "0", "", "", "1", "", "1", "0",
+	}, "\x1f")
+	snap := proc.ParsePS(`
+100 1 zsh -zsh
+200 100 claude claude
+250 200 bash bash -c codex exec review
+300 250 codex codex exec review
+310 300 tmux-agents tmux-agents hook codex stop
+500 1 zsh -zsh
+501 500 codex codex
+502 501 tmux-agents tmux-agents hook codex stop
+`)
+	var out bytes.Buffer
+	err = Run(context.Background(), Env{
+		Store:        store,
+		Tmux:         &tmux.Client{Runner: listPanesRunner{listOut: paneLine}},
+		NotifyConfig: &notify.Config{Enabled: false},
+		Getenv: func(k string) string {
+			if k == "TMUX_PANE" {
+				return "%5"
+			}
+			return ""
+		},
+		PID:          310,
+		TakeSnapshot: func(context.Context) (*proc.Snapshot, error) { return snap, nil },
+		Stdin:        strings.NewReader(`{"cwd":"/repo","session_id":"codex-sub","last_assistant_message":"done"}`),
+		Stdout:       &out,
+	}, "codex", "stop")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != `{"continue":true}` {
+		t.Fatalf("stdout = %q, want {\"continue\":true}", out.String())
+	}
+	ps, _ := store.ReadPane("%5")
+	if ps == nil || ps.Agent != state.AgentClaude || ps.SessionID != "claude-1" || ps.Status != state.StatusRunning {
+		t.Fatalf("codex route fallback corrupted parent claude pane: %+v", ps)
+	}
+
+	// Top-level codex hook in %6 still routes via the descendant fallback.
+	out.Reset()
+	err = Run(context.Background(), Env{
+		Store:        store,
+		Tmux:         &tmux.Client{Runner: listPanesRunner{listOut: paneLine}},
+		NotifyConfig: &notify.Config{Enabled: false},
+		Getenv: func(k string) string {
+			if k == "TMUX_PANE" {
+				return "%6"
+			}
+			return ""
+		},
+		PID:          502,
+		TakeSnapshot: func(context.Context) (*proc.Snapshot, error) { return snap, nil },
+		Stdin:        strings.NewReader(`{"cwd":"/repo","session_id":"codex-top","last_assistant_message":"ready"}`),
+		Stdout:       &out,
+	}, "codex", "stop")
+	if err != nil {
+		t.Fatalf("Run top codex: %v", err)
+	}
+	ps6, _ := store.ReadPane("%6")
+	if ps6 == nil || ps6.Agent != state.AgentCodex || ps6.SessionID != "codex-top" || ps6.LatestResponse != "ready" {
+		t.Fatalf("top-level codex should still route to %%6, got %+v", ps6)
+	}
+}
+
+func TestSessionEndIgnoresMismatchedAgentOrSessionID(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(agent, ev, body string) {
+		t.Helper()
+		if err := Run(context.Background(), Env{
+			Store:        store,
+			NotifyConfig: &notify.Config{Enabled: false},
+			Getenv: func(k string) string {
+				if k == "TMUX_PANE" {
+					return "%8"
+				}
+				return ""
+			},
+			Stdin: strings.NewReader(body),
+		}, agent, ev); err != nil {
+			t.Fatalf("Run(%s, %s): %v", agent, ev, err)
+		}
+	}
+
+	run("claude", "user-prompt-submit", `{"cwd":"/repo","session_id":"s1","prompt":"work"}`)
+
+	// Different session_id must not delete parent pane.
+	run("claude", "session-end", `{"session_id":"s2"}`)
+	if ps, _ := store.ReadPane("%8"); ps == nil || ps.SessionID != "s1" {
+		t.Fatalf("mismatched session_id deleted pane: %+v", ps)
+	}
+
+	// Different agent must not delete parent pane.
+	run("cursor", "session-end", `{"session_id":"c1"}`)
+	if ps, _ := store.ReadPane("%8"); ps == nil || ps.Agent != state.AgentClaude {
+		t.Fatalf("mismatched agent deleted pane: %+v", ps)
+	}
+
+	// Matching agent & session_id deletes pane.
+	run("claude", "session-end", `{"session_id":"s1"}`)
+	if ps, _ := store.ReadPane("%8"); ps != nil {
+		t.Fatalf("matching session-end should delete pane, got %+v", ps)
 	}
 }

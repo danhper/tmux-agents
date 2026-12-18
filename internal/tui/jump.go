@@ -154,8 +154,11 @@ func LoadJumpItems(ctx context.Context, tc *tmux.Client, store *state.Store, sc 
 		lp := e.lp
 		ps := e.ps
 		agent := e.detected
-		if ps != nil && ps.Agent != state.AgentUnknown {
+		if agent == state.AgentUnknown && ps != nil && ps.Agent != state.AgentUnknown {
 			agent = ps.Agent
+		} else if agent != state.AgentUnknown && ps != nil && ps.Agent != state.AgentUnknown && ps.Agent != agent {
+			// Live highest-level process disagrees with stored hook state; ignore stale/mismatched state.
+			ps = nil
 		}
 		isAgent := agent != state.AgentUnknown
 

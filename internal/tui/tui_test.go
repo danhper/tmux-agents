@@ -9,8 +9,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/goldentest"
+	"github.com/danhper/tmux-agents/internal/proc"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/termfocus"
 	"github.com/danhper/tmux-agents/internal/theme"
@@ -1255,5 +1257,92 @@ func TestPermissionBadgeOption(t *testing.T) {
 		if !strings.Contains(shownLine, " "+tc.badge) {
 			t.Errorf("mode %q: expected badge %q when enabled, got %q", tc.mode, tc.badge, shownLine)
 		}
+	}
+}
+
+func TestRefreshKeepsHighestAgentWhenSubprocessAgentRuns(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WritePane(&state.PaneState{
+		PaneID:    "%1",
+		Agent:     state.AgentClaude,
+		SessionID: "claude-1",
+		Status:    state.StatusRunning,
+		Prompt:    "investigate issue",
+		Cwd:       "/work/repo-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Pane %2 has stale codex state even though claude is now the highest live agent.
+	if err := store.WritePane(&state.PaneState{
+		PaneID:    "%2",
+		Agent:     state.AgentCodex,
+		SessionID: "stale-codex",
+		Status:    state.StatusIdle,
+		Prompt:    "old codex prompt",
+		Cwd:       "/work/repo-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sep := "\x1f"
+	row := func(paneID, pid, cmd, title string) string {
+		return strings.Join([]string{
+			"main", "@1", "work", "1", paneID, "1", pid, cmd, "/work/repo-a", title, "0", "", "", "1",
+		}, sep)
+	}
+	listOut := strings.Join([]string{
+		row("%1", "1000", "claude", "codex 01955555"),
+		row("%2", "2000", "claude", "claude"),
+	}, "\n")
+
+	snap := proc.ParsePS(`
+1000 1 zsh -zsh
+1001 1000 claude claude
+1002 1001 bash bash -c codex --yolo exec review
+1003 1002 codex codex --yolo exec review
+2000 1 zsh -zsh
+2001 2000 claude claude
+2002 2001 bash bash -c codex exec helper
+2003 2002 codex codex exec helper
+`)
+
+	m := NewModel(store, &tmux.Client{Runner: fakeTmuxRunner{listPanesOut: listOut}}, "", "test")
+	defer m.Close()
+	m.takeSnapshot = func(context.Context) (*proc.Snapshot, error) { return snap, nil }
+	m.codexThreads = map[string]codexdaemon.Thread{
+		"01955555-aaaa-bbbb-cccc-dddddddddddd": {
+			ID:      "01955555-aaaa-bbbb-cccc-dddddddddddd",
+			Name:    "Codex subprocess thread",
+			Status:  state.StatusRunning,
+			Preview: "review diff",
+		},
+	}
+
+	res, ok := m.cmdRefresh(true)().(refreshResultMsg)
+	if !ok {
+		t.Fatalf("expected refreshResultMsg")
+	}
+	if len(res.groups) != 1 || len(res.groups[0].Panes) != 2 {
+		t.Fatalf("expected 2 panes in 1 repo group, got %+v", res.groups)
+	}
+
+	byID := map[string]PaneItem{}
+	for _, p := range res.groups[0].Panes {
+		byID[p.PaneID] = p
+	}
+
+	// %1 must stay Claude (codex daemon thread mapping & subprocess --yolo must not hijack it).
+	p1 := byID["%1"]
+	if p1.State.Agent != state.AgentClaude || p1.State.SessionID != "claude-1" || p1.State.Prompt != "investigate issue" || p1.State.PermissionMode != state.PermDefault {
+		t.Fatalf("pane %%1 should remain Claude without codex takeover: %+v", p1.State)
+	}
+
+	// %2 had stale codex state while claude is highest live process -> reconciled to Claude.
+	p2 := byID["%2"]
+	if p2.State.Agent != state.AgentClaude || p2.State.SessionID != "" || p2.State.Prompt != "" {
+		t.Fatalf("pane %%2 should be reconciled to highest live agent (Claude): %+v", p2.State)
 	}
 }

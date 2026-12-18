@@ -29,6 +29,11 @@ type Env struct {
 	PID          int
 	Stdin        io.Reader
 	Stdout       io.Writer
+	// Ancestors returns the top-down process ancestor chain for pid (excluding tmux and above).
+	// When non-nil, Run drops hooks originating from nested subprocess agents.
+	Ancestors func(pid int) []proc.Entry
+	// TakeSnapshot overrides proc.TakeSnapshot for deterministic tests.
+	TakeSnapshot func(ctx context.Context) (*proc.Snapshot, error)
 }
 
 // Run processes `tmux-agents hook <agent> <eventName>` and writes any required stdout contract.
@@ -126,6 +131,12 @@ func loadNotifyConfig(ctx context.Context, env Env) notify.Config {
 }
 
 func resolveTargetPanes(ctx context.Context, env Env, agent state.AgentType, sessionID string) []string {
+	if env.Ancestors != nil {
+		if chain := env.Ancestors(env.PID); proc.IsNestedAgentChain(chain, agent) {
+			return nil
+		}
+	}
+
 	envPane := strings.TrimSpace(env.Getenv("TMUX_PANE"))
 
 	// Codex daemon hooks may inherit the daemon's TMUX_PANE (or none).
@@ -147,7 +158,11 @@ func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string
 	if err != nil || len(panes) == 0 {
 		return nil, false
 	}
-	snap, _ := proc.TakeSnapshot(ctx)
+	takeSnap := env.TakeSnapshot
+	if takeSnap == nil {
+		takeSnap = proc.TakeSnapshot
+	}
+	snap, _ := takeSnap(ctx)
 	stored, _ := env.Store.ReadAllPanes()
 
 	var matched []string
@@ -164,7 +179,11 @@ func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string
 			continue
 		}
 		if ps := stored[p.PaneID]; ps != nil && ps.SessionID == sessionID {
-			add(p.PaneID)
+			if snap == nil {
+				add(p.PaneID)
+			} else if top := snap.DetectAgent(p.PanePID); top == state.AgentUnknown || top == state.AgentCodex {
+				add(p.PaneID)
+			}
 			continue
 		}
 		if prefix := codexdaemon.TitleThreadPrefix(p.Title); prefix != "" && strings.HasPrefix(sessionID, prefix) {
@@ -177,10 +196,11 @@ func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string
 		return matched, true
 	}
 
-	// Only fall back to inherited $TMUX_PANE if our hook PID is an actual descendant of that pane.
+	// Only fall back to inherited $TMUX_PANE if our hook PID is an actual descendant of that pane
+	// and is not running inside a nested subprocess agent.
 	if envPane != "" && snap != nil {
 		for _, p := range panes {
-			if p.PaneID == envPane && snap.IsDescendant(p.PanePID, env.PID) {
+			if p.PaneID == envPane && snap.IsDescendant(p.PanePID, env.PID) && !snap.IsNestedAgent(p.PanePID, env.PID, state.AgentCodex) {
 				return []string{envPane}, true
 			}
 		}
@@ -194,10 +214,23 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 
 	switch ev.Kind {
 	case adapter.EventSessionEnd:
-		// Subagent parent protection: atomically check under pane lock and don't wipe
-		// parent while child subagents are active.
+		// Subagent / nested-agent parent protection: atomically check under pane lock and
+		// don't wipe parent while child subagents are active or when the event belongs to
+		// a different agent or session than the pane's current owner.
 		_, _ = env.Store.DeletePaneIf(paneID, func(ps *state.PaneState) bool {
-			return ps == nil || len(ps.Subagents) == 0
+			if ps == nil {
+				return true
+			}
+			if len(ps.Subagents) > 0 {
+				return false
+			}
+			if ps.Agent != state.AgentUnknown && ev.Agent != state.AgentUnknown && ps.Agent != ev.Agent {
+				return false
+			}
+			if ps.SessionID != "" && ev.SessionID != "" && ps.SessionID != ev.SessionID {
+				return false
+			}
+			return true
 		})
 		return
 
