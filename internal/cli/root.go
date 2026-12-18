@@ -20,6 +20,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
 	"github.com/danhper/tmux-agents/internal/hook"
 	"github.com/danhper/tmux-agents/internal/notify"
+	"github.com/danhper/tmux-agents/internal/proc"
 	"github.com/danhper/tmux-agents/internal/remote"
 	"github.com/danhper/tmux-agents/internal/setup"
 	"github.com/danhper/tmux-agents/internal/state"
@@ -221,9 +222,10 @@ func newHookCmd(streams IO) *cobra.Command {
 				NewNotifier: func(opts map[string]string) notify.Sender {
 					return notify.NewSender(opts, remote.DefaultBin, exec.LookPath)
 				},
-				Getenv: streams.Getenv,
-				Stdin:  streams.In,
-				Stdout: streams.Out,
+				Getenv:    streams.Getenv,
+				Ancestors: proc.ReadAncestors,
+				Stdin:     streams.In,
+				Stdout:    streams.Out,
 			}, args[0], args[1])
 		},
 	}

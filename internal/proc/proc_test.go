@@ -75,6 +75,151 @@ func TestSnapshotAgentDetectionAndClaudeRC(t *testing.T) {
 	}
 }
 
+func TestNestedAgentsKeepHighestInTree(t *testing.T) {
+	ps := `
+100 1 zsh -zsh
+101 100 claude claude --resume
+102 101 sh /bin/sh -c tmux-agents hook claude activity-log
+103 102 tmux-agents tmux-agents hook claude activity-log
+110 101 bash bash -c codex --yolo exec review
+111 110 codex codex --yolo exec review
+112 111 sh /bin/sh -c tmux-agents hook codex stop
+113 112 tmux-agents tmux-agents hook codex stop
+120 101 bash bash -c claude -p summarize
+121 120 claude claude -p summarize
+122 121 sh /bin/sh -c tmux-agents hook claude session-end
+123 122 tmux-agents tmux-agents hook claude session-end
+130 111 bash bash -c claude -p nested-again
+131 130 claude claude -p nested-again
+132 131 tmux-agents tmux-agents hook claude stop
+200 1 zsh -zsh
+201 200 codex codex
+202 201 bash bash -c claude rc
+203 202 claude claude rc
+204 201 bash bash -c codex --yolo exec sub
+205 204 codex codex --yolo exec sub
+206 205 tmux-agents tmux-agents hook codex stop
+300 1 fish /opt/homebrew/bin/fish
+301 300 /opt/homebrew/Ca /opt/homebrew/Caskroom/antigravity-cli/1.5.31/antigravity --mode auto
+302 301 zsh zsh -c claude -p test
+303 302 claude claude -p test
+304 303 tmux-agents tmux-agents hook claude user-prompt-submit
+400 1 zsh -zsh
+401 400 node node /usr/local/bin/codex --full-auto
+402 401 codex codex --full-auto
+403 402 sh /bin/sh -c tmux-agents hook codex stop
+404 403 tmux-agents tmux-agents hook codex stop
+405 402 bash bash -c codex exec inner
+406 405 codex codex exec inner
+407 406 tmux-agents tmux-agents hook codex stop
+500 1 zsh -zsh
+501 500 codex codex --no-daemon
+502 501 bash bash -c codex exec child
+503 502 codex codex exec child
+600 1 zsh -zsh
+601 600 claude claude
+602 601 tmux tmux new-session
+603 602 zsh -zsh
+604 603 codex codex
+605 604 tmux-agents tmux-agents hook codex stop
+`
+	snap := ParsePS(ps)
+
+	// 1. Claude launching codex & nested claude: claude stays highest; codex daemon & permission ignored.
+	if got := snap.DetectAgent(100); got != state.AgentClaude {
+		t.Fatalf("DetectAgent(100) = %q, want claude", got)
+	}
+	if snap.HasCodexDaemonClient(100) {
+		t.Fatal("HasCodexDaemonClient(100) should be false when claude is highest")
+	}
+	if mode := snap.InferPermissionMode(100, state.AgentCodex); mode != state.PermDefault {
+		t.Fatalf("InferPermissionMode(100, codex) = %q, want default", mode)
+	}
+	if snap.IsNestedAgent(100, 103, state.AgentClaude) {
+		t.Fatal("top-level claude hook 103 should not be flagged nested")
+	}
+	if !snap.IsNestedAgent(100, 113, state.AgentCodex) {
+		t.Fatal("codex subprocess hook 113 under claude must be flagged nested")
+	}
+	if !snap.IsNestedAgent(100, 123, state.AgentClaude) {
+		t.Fatal("nested claude -p hook 123 under claude must be flagged nested")
+	}
+	if !snap.IsNestedAgent(100, 132, state.AgentClaude) {
+		t.Fatal("3-level claude->codex->claude hook 132 must be flagged nested")
+	}
+
+	// 2. Codex launching claude rc & nested codex --yolo: codex stays highest, no RC exclusion, no child --yolo leak.
+	if got := snap.DetectAgent(200); got != state.AgentCodex {
+		t.Fatalf("DetectAgent(200) = %q, want codex", got)
+	}
+	if snap.HasClaudeRemoteControl(200) {
+		t.Fatal("HasClaudeRemoteControl(200) should be false when codex is above claude rc")
+	}
+	if !snap.HasCodexDaemonClient(200) {
+		t.Fatal("HasCodexDaemonClient(200) should be true for top-level codex")
+	}
+	if mode := snap.InferPermissionMode(200, state.AgentCodex); mode != state.PermDefault {
+		t.Fatalf("InferPermissionMode(200, codex) = %q, want default (must ignore nested --yolo)", mode)
+	}
+	if !snap.IsNestedAgent(200, 206, state.AgentCodex) {
+		t.Fatal("nested codex hook 206 under codex must be flagged nested")
+	}
+
+	// 3. Homebrew cask `antigravity` binary classified as agy and stays highest over subprocess claude.
+	if got := snap.DetectAgent(300); got != state.AgentAgy {
+		t.Fatalf("DetectAgent(300) = %q, want agy", got)
+	}
+	if mode := snap.InferPermissionMode(300, state.AgentAgy); mode != state.PermAuto {
+		t.Fatalf("InferPermissionMode(300, agy) = %q, want auto", mode)
+	}
+	if !snap.IsNestedAgent(300, 304, state.AgentClaude) {
+		t.Fatal("claude subprocess hook 304 under antigravity must be flagged nested")
+	}
+
+	// 4. Direct wrapper (`node /usr/local/bin/codex` -> `codex`) counts as ONE top-level instance,
+	// while a subprocess `codex exec` launched via bash below it is nested.
+	if got := snap.DetectAgent(400); got != state.AgentCodex {
+		t.Fatalf("DetectAgent(400) = %q, want codex", got)
+	}
+	if !snap.HasCodexDaemonClient(400) {
+		t.Fatal("HasCodexDaemonClient(400) should be true for wrapped codex")
+	}
+	if mode := snap.InferPermissionMode(400, state.AgentCodex); mode != state.PermAuto {
+		t.Fatalf("InferPermissionMode(400, codex) = %q, want auto", mode)
+	}
+	if snap.IsNestedAgent(400, 404, state.AgentCodex) {
+		t.Fatal("wrapped top-level codex hook 404 must NOT be flagged nested")
+	}
+	if !snap.IsNestedAgent(400, 407, state.AgentCodex) {
+		t.Fatal("subprocess codex hook 407 below wrapped codex must be flagged nested")
+	}
+
+	// 5. Top-level `codex --no-daemon` launching a child `codex` without `--no-daemon` stays non-daemon.
+	if snap.HasCodexDaemonClient(500) {
+		t.Fatal("HasCodexDaemonClient(500) should ignore nested codex under codex --no-daemon")
+	}
+
+	// 6. Nested tmux server stops ancestor walk so an outer claude does not block inner codex.
+	if snap.IsNestedAgent(0, 605, state.AgentCodex) {
+		t.Fatal("codex inside a nested tmux server should not be flagged nested by outer claude")
+	}
+}
+
+func TestReadAncestorsSelf(t *testing.T) {
+	chain := ReadAncestors(os.Getpid())
+	if len(chain) == 0 {
+		t.Fatal("expected non-empty ancestor chain for current process")
+	}
+	if last := chain[len(chain)-1]; last.PID != os.Getpid() {
+		t.Fatalf("last entry PID = %d, want %d", last.PID, os.Getpid())
+	}
+	for _, e := range chain {
+		if isTmuxProcess(e) {
+			t.Fatalf("ReadAncestors should stop before tmux server, got %+v", chain)
+		}
+	}
+}
+
 func TestParseLsofPortsAndPanePorts(t *testing.T) {
 	ps := `
 10 1 zsh -zsh

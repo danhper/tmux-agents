@@ -65,6 +65,7 @@ func (Claude) Parse(eventName string, input map[string]any) *AgentEvent {
 		return &AgentEvent{
 			Kind:      EventSessionEnd,
 			Agent:     state.AgentClaude,
+			SessionID: base.SessionID,
 			EndReason: jsonStr(input, "end_reason"),
 		}
 	case EventUserPromptSubmit:
@@ -134,6 +135,7 @@ func (Claude) Parse(eventName string, input map[string]any) *AgentEvent {
 		return &AgentEvent{
 			Kind:         EventActivityLog,
 			Agent:        state.AgentClaude,
+			SessionID:    base.SessionID,
 			ToolName:     toolName,
 			ToolInput:    jsonMapField(input, "tool_input"),
 			ToolResponse: jsonAnyField(input, "tool_response"),

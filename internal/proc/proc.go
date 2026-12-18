@@ -33,7 +33,7 @@ func TakeSnapshot(ctx context.Context) (*Snapshot, error) {
 		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,comm=,args=")
+	cmd := exec.CommandContext(ctx, "ps", "-ww", "-eo", "pid=,ppid=,comm=,args=")
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
@@ -131,31 +131,152 @@ func (s *Snapshot) IsDescendant(ancestorPID, pid int) bool {
 	return false
 }
 
-// DetectAgent walks rootPID's process subtree and identifies a live supported agent.
-// Returns AgentUnknown if only `claude rc` / `claude remote-control` is running.
-func (s *Snapshot) DetectAgent(rootPID int) state.AgentType {
-	if s == nil || rootPID <= 0 {
-		return state.AgentUnknown
+// Ancestors returns the top-down ancestor chain for pid.
+// When rootPID > 0, it returns the chain from rootPID down to pid (or nil if pid is not a descendant of rootPID).
+// When rootPID <= 0, it walks up to PID 1, stopping before any tmux server process.
+func (s *Snapshot) Ancestors(rootPID, pid int) []Entry {
+	if s == nil || pid <= 0 {
+		return nil
 	}
+	var rev []Entry
+	seen := map[int]bool{}
+	cur := pid
+	reachedRoot := rootPID <= 0
+	for cur > 0 && !seen[cur] {
+		seen[cur] = true
+		e, ok := s.byPID[cur]
+		if !ok {
+			break
+		}
+		if rootPID <= 0 && isTmuxProcess(e) {
+			break
+		}
+		rev = append(rev, e)
+		if rootPID > 0 && cur == rootPID {
+			reachedRoot = true
+			break
+		}
+		if e.PPID == cur || (rootPID <= 0 && e.PPID <= 1) {
+			break
+		}
+		cur = e.PPID
+	}
+	if !reachedRoot || len(rev) == 0 {
+		return nil
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
+}
+
+// IsNestedAgent reports whether pid runs inside a subprocess agent below a higher-level
+// agent process within rootPID's subtree (or up to the tmux server when rootPID <= 0).
+func (s *Snapshot) IsNestedAgent(rootPID, pid int, hookAgent state.AgentType) bool {
+	return IsNestedAgentChain(s.Ancestors(rootPID, pid), hookAgent)
+}
+
+// IsNestedAgentChain reports whether a top-down ancestor chain belongs to a subprocess agent
+// running beneath a higher-level agent process.
+//
+// Direct runtime/shell wrappers launching the same agent binary (e.g. `node /.../codex` -> `codex`)
+// are treated as part of a single top-level agent instance rather than a nested subprocess agent.
+func IsNestedAgentChain(chain []Entry, hookAgent state.AgentType) bool {
+	topIdx := -1
+	topAgent := state.AgentUnknown
+	for i, e := range chain {
+		if ag := classifyEntry(e); ag != state.AgentUnknown {
+			topIdx = i
+			topAgent = ag
+			break
+		}
+	}
+	if topIdx < 0 {
+		return false
+	}
+	if hookAgent != state.AgentUnknown && topAgent != hookAgent {
+		return true
+	}
+	inWrapperChain := isAgentWrapper(chain[topIdx])
+	for i := topIdx + 1; i < len(chain); i++ {
+		ag := classifyEntry(chain[i])
+		if ag == state.AgentUnknown {
+			inWrapperChain = false
+			continue
+		}
+		if ag != topAgent {
+			return true
+		}
+		if !inWrapperChain {
+			return true
+		}
+		inWrapperChain = isAgentWrapper(chain[i])
+	}
+	return false
+}
+
+// topAgentChain finds the highest agent process in rootPID's subtree (via BFS) and
+// includes any direct wrapper-to-binary children of the same agent immediately beneath it,
+// without descending across non-agent processes or into nested subprocess agents.
+func (s *Snapshot) topAgentChain(rootPID int) ([]Entry, state.AgentType) {
+	if s == nil || rootPID <= 0 {
+		return nil, state.AgentUnknown
+	}
+	var top Entry
+	topAgent := state.AgentUnknown
 	for _, pid := range s.Descendants(rootPID) {
 		e, ok := s.byPID[pid]
 		if !ok {
 			continue
 		}
 		if ag := classifyEntry(e); ag != state.AgentUnknown {
-			return ag
+			top = e
+			topAgent = ag
+			break
 		}
 	}
-	return state.AgentUnknown
+	if topAgent == state.AgentUnknown {
+		return nil, state.AgentUnknown
+	}
+	chain := []Entry{top}
+	seen := map[int]bool{top.PID: true}
+	for i := 0; i < len(chain); i++ {
+		cur := chain[i]
+		if !isAgentWrapper(cur) {
+			continue
+		}
+		for _, childPID := range s.children[cur.PID] {
+			if seen[childPID] {
+				continue
+			}
+			child, ok := s.byPID[childPID]
+			if !ok {
+				continue
+			}
+			if classifyEntry(child) == topAgent {
+				seen[childPID] = true
+				chain = append(chain, child)
+			}
+		}
+	}
+	return chain, topAgent
+}
+
+// DetectAgent walks rootPID's process subtree in BFS order and identifies the highest
+// live supported agent in the tree.
+// Returns AgentUnknown if only `claude rc` / `claude remote-control` is running.
+func (s *Snapshot) DetectAgent(rootPID int) state.AgentType {
+	_, ag := s.topAgentChain(rootPID)
+	return ag
 }
 
 // HasClaudeRemoteControl reports whether rootPID's subtree runs `claude rc` / `claude remote-control`
-// without an interactive `claude` parent above it.
+// without an interactive agent parent above it.
 func (s *Snapshot) HasClaudeRemoteControl(rootPID int) bool {
 	if s == nil || rootPID <= 0 {
 		return false
 	}
-	// BFS from rootPID, pruning subtrees rooted at normal interactive `claude`.
+	// BFS from rootPID, pruning subtrees rooted at any live interactive agent.
 	queue := []int{rootPID}
 	seen := map[int]bool{rootPID: true}
 	for len(queue) > 0 {
@@ -165,7 +286,7 @@ func (s *Snapshot) HasClaudeRemoteControl(rootPID int) bool {
 			if isClaudeRemoteControlEntry(e) {
 				return true
 			}
-			if isInteractiveClaudeEntry(e) {
+			if classifyEntry(e) != state.AgentUnknown {
 				continue
 			}
 		}
@@ -179,48 +300,31 @@ func (s *Snapshot) HasClaudeRemoteControl(rootPID int) bool {
 	return false
 }
 
-// HasCodexDaemonClient reports whether rootPID's subtree runs a live Codex process
-// without `--no-daemon`.
+// HasCodexDaemonClient reports whether the highest-level agent in rootPID's subtree
+// is a live Codex process without `--no-daemon`.
 func (s *Snapshot) HasCodexDaemonClient(rootPID int) bool {
-	if s == nil || rootPID <= 0 {
+	chain, topAgent := s.topAgentChain(rootPID)
+	if topAgent != state.AgentCodex || len(chain) == 0 {
 		return false
 	}
-	for _, pid := range s.Descendants(rootPID) {
-		e, ok := s.byPID[pid]
-		if !ok {
-			continue
-		}
-		if classifyEntry(e) == state.AgentCodex {
-			tokens := strings.Fields(e.Args)
-			embedded := false
-			for _, tok := range tokens {
-				if tok == "--no-daemon" {
-					embedded = true
-					break
-				}
-			}
-			if !embedded {
-				return true
+	for _, e := range chain {
+		for _, tok := range strings.Fields(e.Args) {
+			if tok == "--no-daemon" {
+				return false
 			}
 		}
 	}
-	return false
+	return true
 }
 
-// InferPermissionMode inspects CLI flags in rootPID's subtree for agents that don't
-// report permission_mode in hook payloads (codex, cursor, agy).
+// InferPermissionMode inspects CLI flags on the highest-level agent in rootPID's subtree
+// for agents that don't report permission_mode in hook payloads (codex, cursor, agy).
 func (s *Snapshot) InferPermissionMode(rootPID int, agent state.AgentType) state.PermissionMode {
-	if s == nil || rootPID <= 0 {
+	chain, topAgent := s.topAgentChain(rootPID)
+	if topAgent != agent {
 		return state.PermDefault
 	}
-	for _, pid := range s.Descendants(rootPID) {
-		e, ok := s.byPID[pid]
-		if !ok {
-			continue
-		}
-		if classifyEntry(e) != agent {
-			continue
-		}
+	for _, e := range chain {
 		tokens := strings.Fields(e.Args)
 		switch agent {
 		case state.AgentCodex:
@@ -337,8 +441,22 @@ func isClaudeRemoteControlEntry(e Entry) bool {
 	return false
 }
 
-func isInteractiveClaudeEntry(e Entry) bool {
-	return isClaudeBinary(e) && !isClaudeRemoteControlEntry(e)
+func isTmuxProcess(e Entry) bool {
+	comm := strings.ToLower(filepath.Base(e.Comm))
+	arg0 := strings.ToLower(argv0Base(e.Args))
+	return comm == "tmux" || strings.HasPrefix(comm, "tmux:") || arg0 == "tmux" || strings.HasPrefix(arg0, "tmux:")
+}
+
+func isAgentWrapper(e Entry) bool {
+	if classifyEntry(e) == state.AgentUnknown {
+		return false
+	}
+	switch strings.ToLower(argv0Base(e.Args)) {
+	case "node", "bun", "env", "sh", "bash", "zsh", "dash", "fish", "python", "python3", "ruby", "perl":
+		return true
+	default:
+		return false
+	}
 }
 
 func isClaudeBinary(e Entry) bool {
@@ -366,7 +484,7 @@ func classifyEntry(e Entry) state.AgentType {
 	if comm == "cursor-agent" || arg0 == "cursor-agent" || arg0 == "agent" {
 		return state.AgentCursor
 	}
-	if comm == "agy" || arg0 == "agy" {
+	if comm == "agy" || arg0 == "agy" || comm == "antigravity" || arg0 == "antigravity" {
 		return state.AgentAgy
 	}
 	// Handle node/bun/env wrappers (e.g. `node /path/to/codex ...` or `node .../cursor-agent`)
@@ -382,7 +500,7 @@ func classifyEntry(e Entry) state.AgentType {
 			return state.AgentOpenCode
 		case second == "cursor-agent":
 			return state.AgentCursor
-		case second == "agy":
+		case second == "agy" || second == "antigravity":
 			return state.AgentAgy
 		}
 	}

@@ -268,6 +268,7 @@ type Model struct {
 	codexThreads     map[string]codexdaemon.Thread
 	portsByPID       map[int][]int
 	procSnap         *proc.Snapshot
+	takeSnapshot     func(context.Context) (*proc.Snapshot, error)
 	usageOpts        map[string]string
 	usageLoaded      bool
 	sidebarFocused   bool
@@ -1476,6 +1477,7 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 	store := m.Store
 	codexThreads := m.codexThreads
 	prevSnap := m.procSnap
+	takeSnap := m.takeSnapshot
 	prevPorts := m.portsByPID
 	lastActiveID := m.lastActivePaneID
 	selfPaneID := m.SelfPaneID
@@ -1600,7 +1602,10 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 		snap := prevSnap
 		portsByPID := prevPorts
 		if slowSweep || snap == nil {
-			if s, err := proc.TakeSnapshot(ctx); err == nil {
+			if takeSnap == nil {
+				takeSnap = proc.TakeSnapshot
+			}
+			if s, err := takeSnap(ctx); err == nil {
 				snap = s
 			}
 			portsByPID = proc.ListeningPortsByPID(ctx)
@@ -1672,6 +1677,27 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 				if slowSweep {
 					_ = store.DeletePane(lp.PaneID)
 					continue
+				}
+			}
+
+			// If a fresh process snapshot shows a different highest-level agent than
+			// stored state (e.g. a previous agent exited without SessionEnd or a stray
+			// subprocess hook corrupted state), keep the highest live agent authoritative.
+			if slowSweep && ps != nil && detectedAgent != state.AgentUnknown && ps.Agent != state.AgentUnknown && ps.Agent != detectedAgent {
+				staleAgent := ps.Agent
+				if updated, err := store.UpdatePane(lp.PaneID, func(p *state.PaneState) {
+					if p.Agent != staleAgent {
+						return
+					}
+					*p = state.PaneState{
+						PaneID: lp.PaneID,
+						Agent:  detectedAgent,
+						Status: state.StatusIdle,
+						Cwd:    lp.CurrentPath,
+					}
+					_ = store.ClearActivity(lp.PaneID)
+				}); err == nil && updated != nil {
+					ps = updated
 				}
 			}
 
