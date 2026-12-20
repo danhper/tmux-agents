@@ -214,7 +214,7 @@ func (hp hostPane) isSidebar() bool {
 // isViewer reports whether a remote pane is a telepane viewer: a window on the other
 // machine that shows a pane living elsewhere, which is listed where it lives.
 func (hp hostPane) isViewer() bool {
-	return hp.Options[tmux.OptTelepaneTarget] != "" || filepath.Base(hp.Command) == "telepane"
+	return hp.Options[tmux.OptTelepaneTarget] != "" || tmux.IsTelepaneCommand(hp.Command)
 }
 
 type mirroredPane struct {
@@ -262,7 +262,7 @@ func loadHostPanes(dir, stem string, host Host, hf hostFile) ([]Pane, []OtherPan
 	var agents []Pane
 	var others []OtherPane
 	for _, hp := range hf.Panes {
-		if hp.Dead || hp.isSidebar() {
+		if hp.Dead || hp.isSidebar() || hp.isViewer() {
 			continue
 		}
 		m, ok := best[hp.ID]
@@ -286,7 +286,7 @@ func loadHostPanes(dir, stem string, host Host, hf hostFile) ([]Pane, []OtherPan
 			})
 			continue
 		}
-		if !host.Connected || hp.isViewer() {
+		if !host.Connected {
 			continue
 		}
 		others = append(others, OtherPane{

@@ -556,7 +556,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		} else if msg.sidebarFocused && m.SelectedIdx < 0 && !m.hasRefreshed {
-			if msg.activeWindowID != "" {
+			if !m.selectRemoteByTarget(msg.activeRemote) && msg.activeWindowID != "" {
 				m.selectPaneInWindow(msg.activeWindowID, "")
 			}
 		} else {
@@ -1526,11 +1526,12 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 		activePaneID := ""
 		activeWindowID := ""
 		activePaneCwd := ""
+		activeRemote := ""
 		if selfPane != nil {
 			activeWindowID = selfPane.WindowID
 			sidebarFocused = selfPane.PaneActive && selfPane.WindowActive
-			var fallbackID, fallbackCwd string
-			var lastID, lastCwd string
+			var fallbackID, fallbackCwd, fallbackRemote string
+			var lastID, lastCwd, lastRemote string
 			for _, lp := range livePanes {
 				if lp.WindowID != selfPane.WindowID || lp.IsSidebar() || lp.Dead {
 					continue
@@ -1538,25 +1539,30 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 				if lp.PaneActive {
 					activePaneID = lp.PaneID
 					activePaneCwd = lp.CurrentPath
+					activeRemote = lp.TelepaneTarget
 					break
 				}
 				if lp.PaneID == lastActiveID {
 					lastID = lp.PaneID
 					lastCwd = lp.CurrentPath
+					lastRemote = lp.TelepaneTarget
 				}
 				if fallbackID == "" {
 					fallbackID = lp.PaneID
 					fallbackCwd = lp.CurrentPath
+					fallbackRemote = lp.TelepaneTarget
 				}
 			}
 			if activePaneID == "" {
 				if lastID != "" {
 					activePaneCwd = lastCwd
+					activeRemote = lastRemote
 					if !sidebarFocused {
 						activePaneID = lastID
 					}
 				} else if fallbackID != "" {
 					activePaneCwd = fallbackCwd
+					activeRemote = fallbackRemote
 					if !sidebarFocused {
 						activePaneID = fallbackID
 					}
@@ -1573,32 +1579,30 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 				} else {
 					activePaneID = lp.PaneID
 					activePaneCwd = lp.CurrentPath
+					activeRemote = lp.TelepaneTarget
 				}
 			}
 			if sidebarFocused && activeWindowID != "" {
+				var fallbackRemote string
+				var matchedLast, sawFallback bool
 				for _, lp := range livePanes {
 					if lp.WindowID != activeWindowID || lp.IsSidebar() || lp.Dead {
 						continue
 					}
 					if lp.PaneID == lastActiveID {
 						activePaneCwd = lp.CurrentPath
+						activeRemote = lp.TelepaneTarget
+						matchedLast = true
 						break
 					}
-					if activePaneCwd == "" {
+					if !sawFallback {
 						activePaneCwd = lp.CurrentPath
+						fallbackRemote = lp.TelepaneTarget
+						sawFallback = true
 					}
 				}
-			}
-		}
-
-		// A window showing a remote pane through telepane carries @telepane_target.
-		activeRemote := ""
-		if selfPane != nil {
-			activeRemote = selfPane.TelepaneTarget
-		} else {
-			for _, lp := range livePanes {
-				if lp.TelepaneTarget != "" && isFocused(lp) {
-					activeRemote = lp.TelepaneTarget
+				if !matchedLast {
+					activeRemote = fallbackRemote
 				}
 			}
 		}
@@ -1625,7 +1629,7 @@ func (m *Model) cmdRefresh(slowSweep bool) tea.Cmd {
 			}
 
 			ps := stored[lp.PaneID]
-			if snap != nil && snap.HasClaudeRemoteControl(lp.PanePID) {
+			if lp.IsTelepaneViewer() || (snap != nil && snap.HasClaudeRemoteControl(lp.PanePID)) {
 				if ps != nil {
 					_ = store.DeletePane(lp.PaneID)
 				}

@@ -215,7 +215,7 @@ func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string
 	}
 
 	for _, p := range panes {
-		if p.IsSidebar() || p.Dead {
+		if p.IsSidebar() || p.Dead || p.IsTelepaneViewer() {
 			continue
 		}
 		if ps := stored[p.PaneID]; ps != nil && ps.SessionID == sessionID {

@@ -497,3 +497,202 @@ func TestNewModelRespectsSidebarRemoteOff(t *testing.T) {
 		t.Fatalf("expected empty RemoteDir when @sidebar_remote is off, got %q", m.RemoteDir)
 	}
 }
+
+func TestTeleportedLocalPaneDeletesStaleStateAndSkipsLocalListing(t *testing.T) {
+	sep := "\x1f"
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed stale local state + activity for agy, claude, and codex panes that became telepane viewers.
+	stalePanes := []struct {
+		id     string
+		agent  state.AgentType
+		cmd    string
+		target string
+	}{
+		{id: "%1", agent: state.AgentAgy, cmd: "telepane", target: "atlas:%12"}, // teleported with both cmd and @telepane_target
+		{id: "%2", agent: state.AgentClaude, cmd: "telepane", target: ""},       // viewer by CurrentCommand == "telepane"
+		{id: "%3", agent: state.AgentCodex, cmd: "zsh", target: "atlas:%13"},    // viewer by @telepane_target option alone
+	}
+	for _, tc := range stalePanes {
+		if err := store.WritePane(&state.PaneState{
+			PaneID: tc.id, Agent: tc.agent, Status: state.StatusRunning, Cwd: "/work/api",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendActivity(tc.id, state.ActivityEntry{Tool: "Bash", Label: "stale"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows := []string{
+		strings.Join([]string{"main", "@1", "w1", "1", "%1", "1", "2001", "telepane", "/work/api", "", "0", "", "", "1", "atlas:%12"}, sep),
+		strings.Join([]string{"main", "@2", "w2", "0", "%2", "1", "2002", "telepane", "/work/api", "", "0", "", "", "1", ""}, sep),
+		strings.Join([]string{"main", "@3", "w3", "0", "%3", "1", "2003", "zsh", "/work/api", "", "0", "", "", "1", "atlas:%13"}, sep),
+		strings.Join([]string{"main", "@1", "w1", "1", "%10", "0", "2010", "tmux-agents", "/work/api", "", "0", "sidebar", "2010", "1", ""}, sep),
+	}
+	m := NewModel(store, &tmux.Client{Runner: fakeTmuxRunner{listPanesOut: strings.Join(rows, "\n")}}, "%10", "test")
+	t.Cleanup(m.Close)
+	m.RemoteDir = standardTelepaneDir(t)
+	loadRemote(t, m)
+
+	// Every teleported pane must have its stale state + activity deleted and not appear locally.
+	for _, tc := range stalePanes {
+		if ps, err := store.ReadPane(tc.id); err != nil || ps != nil {
+			t.Errorf("pane %s (%s): expected stale state deleted, got ps=%+v err=%v", tc.id, tc.agent, ps, err)
+		}
+		if acts, _ := store.ReadActivity(tc.id); len(acts) != 0 {
+			t.Errorf("pane %s (%s): expected stale activity deleted, got %+v", tc.id, tc.agent, acts)
+		}
+	}
+	for _, p := range m.flatFilteredPanes() {
+		if !p.IsRemote() {
+			t.Errorf("unexpected local agent pane in sidebar after teleport: %+v", p)
+		}
+	}
+	// Remote atlas:%12 must still be listed and highlighted as active.
+	sel, ok := m.selectedPane()
+	if !ok || !sel.IsRemote() || sel.Key() != "atlas:%12" || !sel.Active {
+		t.Fatalf("expected active remote atlas:%%12 selected, got %+v ok=%v", sel, ok)
+	}
+}
+
+func TestTeleportedPaneInSplitWindowLeavesSiblingUnaffectedAndHighlightsActiveRemote(t *testing.T) {
+	sep := "\x1f"
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WritePane(&state.PaneState{
+		PaneID: "%1", Agent: state.AgentAgy, Status: state.StatusRunning, Cwd: "/work/api",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WritePane(&state.PaneState{
+		PaneID: "%2", Agent: state.AgentClaude, Status: state.StatusIdle, Cwd: "/work/api",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	makeRows := func(p1Active, p2Active, sidebarActive, p2Target, sidebarTarget string) string {
+		return strings.Join([]string{
+			strings.Join([]string{"main", "@1", "work", "1", "%1", p1Active, "2001", "telepane", "/work/api", "", "0", "", "", "1", "atlas:%12"}, sep),
+			strings.Join([]string{"main", "@1", "work", "1", "%2", p2Active, "2002", "claude", "/work/api", "", "0", "", "", "1", p2Target}, sep),
+			strings.Join([]string{"main", "@1", "work", "1", "%10", sidebarActive, "2010", "tmux-agents", "/work/api", "", "0", "sidebar", "2010", "1", sidebarTarget}, sep),
+		}, "\n")
+	}
+
+	// Case 1: pane-level @telepane_target on %1 only, %1 focused in split window.
+	m := NewModel(store, &tmux.Client{Runner: fakeTmuxRunner{listPanesOut: makeRows("1", "0", "0", "", "")}}, "%10", "test")
+	t.Cleanup(m.Close)
+	m.RemoteDir = standardTelepaneDir(t)
+	loadRemote(t, m)
+
+	if ps, err := store.ReadPane("%1"); err != nil || ps != nil {
+		t.Fatalf("expected teleported %%1 stale state deleted, got %+v err=%v", ps, err)
+	}
+	if ps, err := store.ReadPane("%2"); err != nil || ps == nil || ps.Agent != state.AgentClaude {
+		t.Fatalf("expected sibling %%2 state preserved, got %+v err=%v", ps, err)
+	}
+
+	var sawLocal2 bool
+	for _, p := range m.flatFilteredPanes() {
+		if !p.IsRemote() && p.PaneID == "%1" {
+			t.Fatalf("teleported pane %%1 should not be listed locally: %+v", p)
+		}
+		if !p.IsRemote() && p.PaneID == "%2" {
+			sawLocal2 = true
+			if p.Active {
+				t.Fatalf("sibling %%2 should not be active while %%1 is focused: %+v", p)
+			}
+		}
+	}
+	if !sawLocal2 {
+		t.Fatal("expected sibling local claude pane %2 to remain in sidebar")
+	}
+	if sel, ok := m.selectedPane(); !ok || sel.Key() != "atlas:%12" || !sel.Active {
+		t.Fatalf("expected atlas:%%12 active and selected when %%1 focused, got %+v ok=%v", sel, ok)
+	}
+
+	// Case 2: move focus from teleported %1 to sidebar %10 -> atlas:%12 stays active via lastActivePaneID.
+	m.Tmux = &tmux.Client{Runner: fakeTmuxRunner{listPanesOut: makeRows("0", "0", "1", "", "")}}
+	m.Update(m.cmdRefresh(false)())
+	if sel, ok := m.selectedPane(); !ok || sel.Key() != "atlas:%12" || !sel.Active {
+		t.Fatalf("expected atlas:%%12 to stay active while sidebar focused, got %+v ok=%v", sel, ok)
+	}
+
+	// Case 3: focus sibling local pane %2 (even if window-level @telepane_target leaked onto %2 and sidebar)
+	// -> %2 stays unaffected and becomes active, while atlas:%12 is no longer active.
+	m.Tmux = &tmux.Client{Runner: fakeTmuxRunner{listPanesOut: makeRows("0", "1", "0", "atlas:%12", "atlas:%12")}}
+	m.Update(m.cmdRefresh(false)())
+	if ps, err := store.ReadPane("%2"); err != nil || ps == nil {
+		t.Fatalf("sibling %%2 state must not be deleted when window-level @telepane_target is set: %+v err=%v", ps, err)
+	}
+	if sel, ok := m.selectedPane(); !ok || sel.IsRemote() || sel.PaneID != "%2" || !sel.Active {
+		t.Fatalf("expected local %%2 active and selected, got %+v ok=%v", sel, ok)
+	}
+	for _, p := range m.flatFilteredPanes() {
+		if p.Key() == "atlas:%12" && p.Active {
+			t.Fatalf("expected atlas:%%12 inactive when sibling %%2 is focused: %+v", p)
+		}
+	}
+}
+
+func TestLoadJumpItemsSkipsTelepaneViewerAndDeletesStaleState(t *testing.T) {
+	sep := "\x1f"
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, agent := range map[string]state.AgentType{
+		"%1": state.AgentAgy,
+		"%2": state.AgentCodex,
+		"%3": state.AgentClaude,
+	} {
+		if err := store.WritePane(&state.PaneState{
+			PaneID: id, Agent: agent, Status: state.StatusIdle, Cwd: "/work/api",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	out := strings.Join([]string{
+		// Split window @1: teleported %1, sibling claude %3, sibling shell %4, sidebar %10.
+		strings.Join([]string{"main", "@1", "work", "1", "%1", "1", "2001", "telepane", "/work/api", "", "0", "", "", "1", "atlas:%12", "0", "0"}, sep),
+		strings.Join([]string{"main", "@1", "work", "1", "%3", "0", "2003", "claude", "/work/api", "", "0", "", "", "1", "", "0", "1"}, sep),
+		strings.Join([]string{"main", "@1", "work", "1", "%4", "0", "2004", "zsh", "/work/api", "", "0", "", "", "1", "", "0", "2"}, sep),
+		strings.Join([]string{"main", "@1", "work", "1", "%10", "0", "2010", "tmux-agents", "/work/api", "", "0", "sidebar", "2010", "1", "", "0", "3"}, sep),
+		// Window @2: viewer by command only (no @telepane_target).
+		strings.Join([]string{"main", "@2", "tp", "0", "%2", "1", "2002", "telepane", "/work/api", "", "0", "", "", "1", "", "1", "0"}, sep),
+	}, "\n")
+
+	tc := &tmux.Client{Runner: fakeTmuxRunner{listPanesOut: out}}
+	items, err := LoadJumpItems(context.Background(), tc, store, nil, nil)
+	if err != nil {
+		t.Fatalf("LoadJumpItems: %v", err)
+	}
+
+	got := map[string]JumpItem{}
+	for _, it := range items {
+		got[it.PaneID] = it
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected only %%3 and %%4 in jump items, got %+v", items)
+	}
+	if !got["%3"].IsAgent || got["%3"].Agent != state.AgentClaude {
+		t.Errorf("expected sibling agent %%3 preserved, got %+v", got["%3"])
+	}
+	if got["%4"].IsAgent || got["%4"].Command != "zsh" {
+		t.Errorf("expected sibling shell %%4 preserved, got %+v", got["%4"])
+	}
+	for _, id := range []string{"%1", "%2"} {
+		if ps, err := store.ReadPane(id); err != nil || ps != nil {
+			t.Errorf("expected stale state for viewer %s deleted, got %+v err=%v", id, ps, err)
+		}
+	}
+	if ps, err := store.ReadPane("%3"); err != nil || ps == nil {
+		t.Errorf("expected sibling %%3 state preserved, got %+v err=%v", ps, err)
+	}
+}

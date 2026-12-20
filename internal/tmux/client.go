@@ -174,7 +174,49 @@ func (c *Client) ListPanes(ctx context.Context) ([]LivePane, error) {
 		seenIdx[p.PanePID] = len(outPanes)
 		outPanes = append(outPanes, p)
 	}
+	normalizeTelepaneTargets(outPanes)
 	return outPanes, nil
+}
+
+// normalizeTelepaneTargets prevents a window-level @telepane_target option from
+// tagging sidebar panes or sibling non-viewer panes in a split window, while
+// preserving pane-level @telepane_target (in any window) and window-level
+// @telepane_target (in windows with a single non-sidebar pane).
+func normalizeTelepaneTargets(panes []LivePane) {
+	type winInfo struct {
+		contentCount         int
+		allContentHaveTarget bool
+	}
+	byWin := make(map[string]*winInfo)
+	for i := range panes {
+		p := &panes[i]
+		if p.IsSidebar() || p.SidebarPID > 0 || p.Dead {
+			continue
+		}
+		info := byWin[p.WindowID]
+		if info == nil {
+			info = &winInfo{allContentHaveTarget: true}
+			byWin[p.WindowID] = info
+		}
+		info.contentCount++
+		if p.TelepaneTarget == "" {
+			info.allContentHaveTarget = false
+		}
+	}
+	for i := range panes {
+		p := &panes[i]
+		if p.IsSidebar() || p.SidebarPID > 0 {
+			p.TelepaneTarget = ""
+			continue
+		}
+		if p.TelepaneTarget == "" {
+			continue
+		}
+		info := byWin[p.WindowID]
+		if info != nil && info.contentCount > 1 && info.allContentHaveTarget && !IsTelepaneCommand(p.CurrentCommand) {
+			p.TelepaneTarget = ""
+		}
+	}
 }
 
 func paneScore(p LivePane) int {

@@ -1,6 +1,9 @@
 package tmux
 
-import "strings"
+import (
+	"path/filepath"
+	"strings"
+)
 
 // Option names stored in tmux.
 const (
@@ -31,7 +34,7 @@ const (
 	OptSidebarRemote = "@sidebar_remote"
 	// OptSidebarTelepaneBin names the telepane binary used to open remote sessions.
 	OptSidebarTelepaneBin = "@sidebar_telepane_bin"
-	// OptTelepaneTarget is the window option telepane sets to "host:pane" on windows showing a remote pane.
+	// OptTelepaneTarget is the pane/window option telepane sets to "host:pane" on panes showing a remote pane.
 	OptTelepaneTarget = "@telepane_target"
 	// OptSidebarJumpRemotePanes turns on or off the other machines' panes that run no
 	// agent (shells and other programs) in the go-to-anything picker. On unless set to off.
@@ -65,7 +68,8 @@ type LivePane struct {
 	Dead            bool
 	Role            string
 	SidebarPID      int
-	// TelepaneTarget is the window's @telepane_target ("host:pane") when it shows a remote pane.
+	// TelepaneTarget is the pane's @telepane_target ("host:pane") when it shows a remote pane
+	// (or the window's @telepane_target for single-pane windows).
 	TelepaneTarget string
 	// WindowIndex and PaneIndex are the numbers tmux shows for the window and the pane,
 	// or -1 when tmux did not report them.
@@ -76,6 +80,16 @@ type LivePane struct {
 // IsSidebar reports whether this pane is a sidebar instance.
 func (p LivePane) IsSidebar() bool {
 	return p.Role == RoleSidebar
+}
+
+// IsTelepaneCommand reports whether cmd is the telepane binary.
+func IsTelepaneCommand(cmd string) bool {
+	return filepath.Base(strings.TrimSpace(cmd)) == "telepane"
+}
+
+// IsTelepaneViewer reports whether this pane is a telepane viewer showing a remote pane.
+func (p LivePane) IsTelepaneViewer() bool {
+	return !p.IsSidebar() && p.SidebarPID == 0 && (p.TelepaneTarget != "" || IsTelepaneCommand(p.CurrentCommand))
 }
 
 // OptionEnabled reports whether the on/off option name is on in opts. An option that is

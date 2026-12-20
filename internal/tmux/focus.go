@@ -340,7 +340,7 @@ func findTelepanePane(panes []LivePane, windowID, target string) (LivePane, bool
 				continue
 			}
 			score := 0
-			if lp.CurrentCommand == "telepane" {
+			if IsTelepaneCommand(lp.CurrentCommand) {
 				score += 4
 			}
 			if target != "" && lp.TelepaneTarget == target {
