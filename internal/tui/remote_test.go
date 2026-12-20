@@ -483,3 +483,17 @@ func TestJumpListsRemoteSessions(t *testing.T) {
 		t.Fatal("local items have no telepane target")
 	}
 }
+
+func TestNewModelRespectsSidebarRemoteOff(t *testing.T) {
+	t.Setenv("TMUX_AGENTS_NO_UPDATE_CHECK", "1")
+	tc := &tmux.Client{Runner: &recordingTmuxRunner{
+		responses: map[string]string{
+			"show-options -g": "@sidebar_remote off\n",
+		},
+	}}
+	m := NewModel(nil, tc, "%1", "dev")
+	defer m.Close()
+	if m.RemoteDir != "" {
+		t.Fatalf("expected empty RemoteDir when @sidebar_remote is off, got %q", m.RemoteDir)
+	}
+}

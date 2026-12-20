@@ -268,7 +268,11 @@ func LoadRemoteJumpItems(panes []remote.Pane) []JumpItem {
 
 // RemoteJumpItems returns the picker items for the other machines: their agent sessions,
 // and their panes that run no agent unless @sidebar_jump_remote_panes is off in opts.
+// When @sidebar_remote is off, no remote items are returned.
 func RemoteJumpItems(agents []remote.Pane, others []remote.OtherPane, opts map[string]string) []JumpItem {
+	if !tmux.OptionEnabled(opts, tmux.OptSidebarRemote) {
+		return nil
+	}
 	items := LoadRemoteJumpItems(agents)
 	if tmux.OptionEnabled(opts, tmux.OptSidebarJumpRemotePanes) {
 		items = append(items, LoadRemoteOtherJumpItems(others)...)

@@ -317,6 +317,10 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 	if slices.Contains(bottomTabs, TabUsage) {
 		usagePoller = usage.NewPoller(usageCfg.RefreshInterval, version)
 	}
+	remoteDir := ""
+	if tmux.OptionEnabled(opts, tmux.OptSidebarRemote) {
+		remoteDir = remote.Dir(os.Getenv)
+	}
 	m := &Model{
 		Store:               store,
 		Tmux:                tc,
@@ -343,7 +347,7 @@ func NewModel(store *state.Store, tc *tmux.Client, selfPaneID, version string) *
 		gitByDir:            map[string]gitinfo.Status{},
 		sessionTitles:       map[string]string{},
 		codexThreads:        map[string]codexdaemon.Thread{},
-		RemoteDir:           remote.Dir(os.Getenv),
+		RemoteDir:           remoteDir,
 	}
 	if store != nil {
 		if w, err := state.Watch(store); err == nil {

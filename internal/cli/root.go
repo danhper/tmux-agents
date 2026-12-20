@@ -220,7 +220,9 @@ func newHookCmd(streams IO) *cobra.Command {
 			return hook.Run(cmd.Context(), hook.Env{
 				Tmux: tmux.NewClient(),
 				NewNotifier: func(opts map[string]string) notify.Sender {
-					return notify.NewSender(opts, remote.DefaultBin, exec.LookPath)
+					return notify.NewSender(opts, remote.DefaultBin, exec.LookPath, func() bool {
+						return remote.Available(streams.Getenv)
+					})
 				},
 				Getenv:    streams.Getenv,
 				Ancestors: proc.ReadAncestors,
@@ -432,10 +434,12 @@ func newJumpCmd(streams IO) *cobra.Command {
 				return err
 			}
 			opts := tc.GlobalOptions(ctx)
-			if agents, others, _, err := remote.LoadAll(remote.Dir(streams.Getenv)); err == nil {
-				if added := tui.RemoteJumpItems(agents, others, opts); len(added) > 0 {
-					items = append(items, added...)
-					tui.SortJumpItems(items)
+			if tmux.OptionEnabled(opts, tmux.OptSidebarRemote) {
+				if agents, others, _, err := remote.LoadAll(remote.Dir(streams.Getenv)); err == nil {
+					if added := tui.RemoteJumpItems(agents, others, opts); len(added) > 0 {
+						items = append(items, added...)
+						tui.SortJumpItems(items)
+					}
 				}
 			}
 			model := tui.NewJumpModel(items, opts)

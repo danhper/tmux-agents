@@ -98,6 +98,39 @@ func userCacheDir(getenv func(string) string) string {
 	return filepath.Join(home, ".cache")
 }
 
+// ConfigPath returns telepane's config file path: $TELEPANE_CONFIG, else
+// $XDG_CONFIG_HOME/telepane/config.toml, else ~/.config/telepane/config.toml.
+// Returns "" when none of those can be resolved.
+func ConfigPath(getenv func(string) string) string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if p := strings.TrimSpace(getenv("TELEPANE_CONFIG")); p != "" {
+		return filepath.Clean(p)
+	}
+	if x := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); x != "" {
+		return filepath.Join(x, "telepane", "config.toml")
+	}
+	if home := strings.TrimSpace(getenv("HOME")); home != "" {
+		return filepath.Join(home, ".config", "telepane", "config.toml")
+	}
+	return ""
+}
+
+// Available reports whether telepane appears to be set up on this machine: either its
+// runtime directory or its config file exists. Costs at most two stat calls.
+func Available(getenv func(string) string) bool {
+	if info, err := os.Stat(Dir(getenv)); err == nil && info.IsDir() {
+		return true
+	}
+	if cfg := ConfigPath(getenv); cfg != "" {
+		if info, err := os.Stat(cfg); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 type hostFile struct {
 	Host      string     `json:"host"`
 	Connected bool       `json:"connected"`

@@ -91,6 +91,43 @@ func TestDir(t *testing.T) {
 	}
 }
 
+func TestConfigPathAndAvailable(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+	if got := ConfigPath(env(map[string]string{"TELEPANE_CONFIG": "/custom/tp.toml", "XDG_CONFIG_HOME": "/xdg"})); got != "/custom/tp.toml" {
+		t.Fatalf("TELEPANE_CONFIG: %q", got)
+	}
+	if got := ConfigPath(env(map[string]string{"XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"})); got != "/xdg/telepane/config.toml" {
+		t.Fatalf("XDG_CONFIG_HOME: %q", got)
+	}
+	if got := ConfigPath(env(map[string]string{"HOME": "/home/u"})); got != "/home/u/.config/telepane/config.toml" {
+		t.Fatalf("HOME: %q", got)
+	}
+	if got := ConfigPath(env(nil)); got != "" {
+		t.Fatalf("empty env: %q", got)
+	}
+
+	base := t.TempDir()
+	missingRuntime := filepath.Join(base, "runtime")
+	missingCfg := filepath.Join(base, "config.toml")
+	if Available(env(map[string]string{"TELEPANE_RUNTIME_DIR": missingRuntime, "TELEPANE_CONFIG": missingCfg})) {
+		t.Fatal("expected Available=false when neither runtime dir nor config exists")
+	}
+
+	if err := os.MkdirAll(missingRuntime, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !Available(env(map[string]string{"TELEPANE_RUNTIME_DIR": missingRuntime, "TELEPANE_CONFIG": missingCfg})) {
+		t.Fatal("expected Available=true when runtime dir exists")
+	}
+
+	otherRuntime := filepath.Join(base, "other-runtime")
+	writeRaw(t, missingCfg, "[inventory]\n")
+	if !Available(env(map[string]string{"TELEPANE_RUNTIME_DIR": otherRuntime, "TELEPANE_CONFIG": missingCfg})) {
+		t.Fatal("expected Available=true when config file exists")
+	}
+}
+
 func TestLoadMissingDir(t *testing.T) {
 	panes, hosts, err := Load(filepath.Join(t.TempDir(), "nope"))
 	if err != nil || panes != nil || hosts != nil {

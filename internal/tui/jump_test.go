@@ -147,6 +147,9 @@ func TestRemotePanesWithoutAnAgentCanBeTurnedOff(t *testing.T) {
 	if got := ids(map[string]string{opt: "off"}); got != "%1" {
 		t.Errorf("off: %q, want the agent session only", got)
 	}
+	if got := ids(map[string]string{"@sidebar_remote": "off"}); got != "" {
+		t.Errorf("@sidebar_remote off: %q, want no remote items", got)
+	}
 }
 
 func TestJumpModelInteractionAndSelection(t *testing.T) {

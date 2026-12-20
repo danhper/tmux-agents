@@ -15,6 +15,7 @@ import (
 	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/notify"
 	"github.com/danhper/tmux-agents/internal/proc"
+	"github.com/danhper/tmux-agents/internal/remote"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/tmux"
 )
@@ -35,6 +36,9 @@ type Env struct {
 	Stdout       io.Writer
 	// ProbeRepo resolves repository identity for a directory (default: gitinfo.ProbeRepo).
 	ProbeRepo func(ctx context.Context, dir string) gitinfo.RepoIdentity
+	// RecordRepo reports whether hooks should probe and record git repo identity for remote
+	// peers (default: remote.Available(env.Getenv)).
+	RecordRepo func() bool
 	// Ancestors returns the top-down process ancestor chain for pid (excluding tmux and above).
 	// When non-nil, Run drops hooks originating from nested subprocess agents.
 	Ancestors func(pid int) []proc.Entry
@@ -381,11 +385,16 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		resolvedCwd = state.ResolveWorkspaceCwd(panePath, ev.Cwd, ev.WorkspacePaths)
 	}
 
-	// Record the repository for other machines. The probe runs before taking the pane
-	// lock, and only when the cwd changed or a turn/session starts (hooks run on every tool call).
+	// Record the repository for other machines when telepane is set up. The probe runs
+	// before taking the pane lock, and only when the cwd changed or a turn/session starts
+	// (hooks run on every tool call).
 	var repoID *gitinfo.RepoIdentity
 	repoCwd := ""
-	if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop {
+	shouldRecordRepo := env.RecordRepo
+	if shouldRecordRepo == nil {
+		shouldRecordRepo = func() bool { return remote.Available(env.Getenv) }
+	}
+	if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop && shouldRecordRepo() {
 		prev, _ := env.Store.ReadPane(paneID)
 		repoCwd = resolvedCwd
 		if repoCwd == "" && prev != nil {

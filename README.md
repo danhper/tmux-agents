@@ -92,16 +92,18 @@ telepane service restart
 
 There are two blocks. `[[mirror]]` shares the state of this machine's agent sessions. `[inventory]` publishes each pane's role, which is how the other machines tell this machine's sidebar panes from its shells; a config written before that block existed gets it added by running `--install` again.
 
-Hooks record each pane's repository and branch so remote rows can be grouped without running git remotely. With no telepane runtime directory there is nothing to load and the sidebar looks exactly as before.
+Hooks record each pane's repository and branch when telepane is set up on this machine, so remote rows can be grouped without running git remotely. With no telepane config or runtime directory there is nothing to probe or load and the sidebar looks and behaves as before.
 
 ```tmux
+# Turn off all telepane integration (remote sessions and telepane notifications; default: on)
+set -g @sidebar_remote off
 # Binary used to open remote sessions (default: telepane from PATH)
 set -g @sidebar_telepane_bin '/path/to/telepane'
 # Other machines' shells and other non-agent panes in the jump popup (default: on)
 set -g @sidebar_jump_remote_panes off
 ```
 
-When telepane is available (`@sidebar_telepane_bin`, else `telepane` on PATH), desktop notifications are sent with `telepane notify`, so they appear on whichever of your machines you used most recently instead of the machine the agent runs on. If telepane is missing, cannot be reached or fails, the notification falls back to a local one, exactly as before. The existing cooldown and event filters still apply.
+When telepane is set up (a config or runtime directory exists, or `@sidebar_telepane_bin` is set explicitly) and its binary is available, desktop notifications are sent with `telepane notify`, so they appear on whichever of your machines you used most recently instead of the machine the agent runs on. If telepane is missing, cannot be reached or fails, the notification falls back to a local one, exactly as before. The existing cooldown and event filters still apply.
 
 ```tmux
 # Route notifications through telepane when it is set up (default: on)

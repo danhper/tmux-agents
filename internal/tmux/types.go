@@ -26,6 +26,9 @@ const (
 	OptSidebarKey             = "@sidebar_key"
 	OptSidebarKeyAll          = "@sidebar_key_all"
 
+	// OptSidebarRemote turns on or off all telepane integration (remote sessions in the
+	// sidebar and jump popup, and telepane notification routing). On unless set to off.
+	OptSidebarRemote = "@sidebar_remote"
 	// OptSidebarTelepaneBin names the telepane binary used to open remote sessions.
 	OptSidebarTelepaneBin = "@sidebar_telepane_bin"
 	// OptTelepaneTarget is the window option telepane sets to "host:pane" on windows showing a remote pane.

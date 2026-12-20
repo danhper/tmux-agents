@@ -2,6 +2,7 @@ package hook
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,7 +18,10 @@ func TestHookRecordsRepoOnlyWhenNeeded(t *testing.T) {
 	}
 	var probed []string
 	branch := "main"
-	env := map[string]string{"TMUX_PANE": "%7"}
+	env := map[string]string{
+		"TMUX_PANE":            "%7",
+		"TELEPANE_RUNTIME_DIR": t.TempDir(),
+	}
 	run := func(event, body string) {
 		t.Helper()
 		err := Run(context.Background(), Env{
@@ -64,5 +68,45 @@ func TestHookRecordsRepoOnlyWhenNeeded(t *testing.T) {
 	ps, _ = store.ReadPane("%7")
 	if len(probed) != 3 || probed[2] != "/src/api-wt" || !ps.IsWorktree || ps.RepoCwd != "/src/api-wt" {
 		t.Fatalf("expected re-probe on cwd change, probed=%v state=%+v", probed, ps)
+	}
+}
+
+func TestHookSkipsRepoProbeWithoutTelepane(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	env := map[string]string{
+		"TMUX_PANE":            "%8",
+		"TELEPANE_RUNTIME_DIR": filepath.Join(base, "no-runtime"),
+		"TELEPANE_CONFIG":      filepath.Join(base, "no-config.toml"),
+	}
+	probed := 0
+	for _, ev := range []struct{ name, body string }{
+		{"session-start", `{"cwd":"/src/api","session_id":"s1","source":"startup"}`},
+		{"user-prompt-submit", `{"cwd":"/src/api","session_id":"s1","prompt":"go"}`},
+		{"cwd-changed", `{"cwd":"/src/other","session_id":"s1"}`},
+	} {
+		err := Run(context.Background(), Env{
+			Store:  store,
+			Getenv: func(k string) string { return env[k] },
+			Now:    func() time.Time { return time.Unix(3000, 0) },
+			Stdin:  strings.NewReader(ev.body),
+			ProbeRepo: func(_ context.Context, _ string) gitinfo.RepoIdentity {
+				probed++
+				return gitinfo.RepoIdentity{GroupKey: "/src/api", GroupName: "api", Branch: "main"}
+			},
+		}, "claude", ev.name)
+		if err != nil {
+			t.Fatalf("Run(%s): %v", ev.name, err)
+		}
+	}
+	if probed != 0 {
+		t.Fatalf("expected 0 git probes without telepane, got %d", probed)
+	}
+	ps, _ := store.ReadPane("%8")
+	if ps == nil || ps.RepoKey != "" || ps.RepoName != "" || ps.RepoCwd != "" {
+		t.Fatalf("expected empty repo fields, got %+v", ps)
 	}
 }

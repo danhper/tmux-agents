@@ -162,15 +162,19 @@ func (t TelepaneSender) SendEvent(ctx context.Context, m Message) error {
 	return nil
 }
 
-// NewSender picks TelepaneSender when the telepane binary resolves and
-// @sidebar_notifications_via_telepane is not off; otherwise OSSender.
-func NewSender(opts map[string]string, defaultBin string, lookPath func(string) (string, error)) Sender {
-	switch strings.ToLower(strings.TrimSpace(opts[tmux.OptSidebarNotificationsViaTelepane])) {
-	case "off", "false", "0":
+// NewSender picks TelepaneSender when remote integration and telepane notifications
+// are enabled, telepane is set up (or @sidebar_telepane_bin is set explicitly), and
+// the binary resolves; otherwise OSSender.
+func NewSender(opts map[string]string, defaultBin string, lookPath func(string) (string, error), available func() bool) Sender {
+	if !tmux.OptionEnabled(opts, tmux.OptSidebarRemote) ||
+		!tmux.OptionEnabled(opts, tmux.OptSidebarNotificationsViaTelepane) {
 		return OSSender{}
 	}
 	bin := strings.TrimSpace(opts[tmux.OptSidebarTelepaneBin])
 	if bin == "" {
+		if available != nil && !available() {
+			return OSSender{}
+		}
 		bin = defaultBin
 	}
 	if _, err := lookPath(bin); err != nil {

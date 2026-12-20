@@ -97,16 +97,28 @@ func TestTelepaneSenderAppliesTimeout(t *testing.T) {
 func TestNewSender(t *testing.T) {
 	found := func(string) (string, error) { return "/bin/telepane", nil }
 	missing := func(string) (string, error) { return "", errors.New("nf") }
-	if _, ok := NewSender(nil, "telepane", found).(TelepaneSender); !ok {
-		t.Fatal("want TelepaneSender by default")
+	avail := func() bool { return true }
+	unavail := func() bool { return false }
+
+	if _, ok := NewSender(nil, "telepane", found, avail).(TelepaneSender); !ok {
+		t.Fatal("want TelepaneSender when telepane is available")
 	}
-	if s, ok := NewSender(map[string]string{tmux.OptSidebarTelepaneBin: "/opt/tp"}, "telepane", found).(TelepaneSender); !ok || s.Bin != "/opt/tp" {
-		t.Fatalf("bin option not used: %#v", s)
+	if _, ok := NewSender(nil, "telepane", found, unavail).(OSSender); !ok {
+		t.Fatal("binary on PATH alone without telepane setup should use OSSender")
 	}
-	if _, ok := NewSender(map[string]string{tmux.OptSidebarNotificationsViaTelepane: "off"}, "telepane", found).(OSSender); !ok {
+	if s, ok := NewSender(map[string]string{tmux.OptSidebarTelepaneBin: "/opt/tp"}, "telepane", found, unavail).(TelepaneSender); !ok || s.Bin != "/opt/tp" {
+		t.Fatalf("explicit bin option should use TelepaneSender: %#v", s)
+	}
+	if _, ok := NewSender(map[string]string{tmux.OptSidebarRemote: "off", tmux.OptSidebarTelepaneBin: "/opt/tp"}, "telepane", found, avail).(OSSender); !ok {
+		t.Fatal("@sidebar_remote off should use OSSender")
+	}
+	if _, ok := NewSender(map[string]string{tmux.OptSidebarNotificationsViaTelepane: "off"}, "telepane", found, avail).(OSSender); !ok {
 		t.Fatal("option off should use OSSender")
 	}
-	if _, ok := NewSender(nil, "telepane", missing).(OSSender); !ok {
+	if _, ok := NewSender(map[string]string{tmux.OptSidebarNotificationsViaTelepane: "no"}, "telepane", found, avail).(OSSender); !ok {
+		t.Fatal("option no should use OSSender")
+	}
+	if _, ok := NewSender(nil, "telepane", missing, avail).(OSSender); !ok {
 		t.Fatal("missing binary should use OSSender")
 	}
 }
