@@ -74,43 +74,23 @@ tmux-agents setup opencode --install
 | `R` | Force-refresh `Usage` tab |
 | `Esc` | Return focus to panes / close popup |
 
-## Remote sessions
+## Remote sessions (optional)
 
-The sidebar can also list agent sessions running on your **other machines**, marked with a muted host label (`atlas`, or `atlas (offline)` and dimmed when the host is unreachable). Remote sessions join the local group of the same repository name, and local rows come first. Press Enter (or click) on one to open it in a local tmux window; the window of an opened session marks its row as active. The Activity tab works for remote rows, and the Git tab only shows a "remote session on <host>" note.
+With [`telepane`](https://github.com/danhper/telepane), the sidebar and `/` jump popup also list agents (and other panes) on your other machines, grouped by repo with a muted host label. Press `Enter` or click to open a remote pane in a local tmux window; desktop notifications route to whichever machine you used last (falling back locally if unreachable). Without telepane set up, everything stays local.
 
-The `/` jump popup lists the remote sessions too, and after this machine's own panes it lists the other machines' panes that run no agent: shells and any other program. Choosing one opens it the same way. Sidebar panes, panes of unreachable machines and telepane's own viewer windows are left out.
-
-A row for a pane that runs no agent ends with where the pane is, as tmux writes it: `session:window`, plus `.pane` when several listed panes share the window. These rows are in tmux's own order, so two shells in the same directory can be told apart by their window number.
-
-The cross-machine plumbing is [`telepane`](https://github.com/danhper/telepane): tmux-agents only reads the files it maintains and runs `telepane open <host>:<pane>`. On **every machine** (including the one running the sidebar), run telepane and tell it to share tmux-agents state with its peers:
+Run on each machine:
 
 ```bash
-tmux-agents setup telepane            # print the telepane config blocks for this machine
-tmux-agents setup telepane --install  # add them to the telepane config (keeps a .bak)
+tmux-agents setup telepane --install  # add mirror & pane inventory (creates .bak; omit --install to preview)
 telepane service restart
 ```
 
-There are two blocks. `[[mirror]]` shares the state of this machine's agent sessions. `[inventory]` publishes each pane's role, which is how the other machines tell this machine's sidebar panes from its shells; a config written before that block existed gets it added by running `--install` again.
-
-Hooks record each pane's repository and branch when telepane is set up on this machine, so remote rows can be grouped without running git remotely. With no telepane config or runtime directory there is nothing to probe or load and the sidebar looks and behaves as before.
-
 ```tmux
-# Turn off all telepane integration (remote sessions and telepane notifications; default: on)
-set -g @sidebar_remote off
-# Binary used to open remote sessions (default: telepane from PATH)
-set -g @sidebar_telepane_bin '/path/to/telepane'
-# Other machines' shells and other non-agent panes in the jump popup (default: on)
-set -g @sidebar_jump_remote_panes off
+set -g @sidebar_remote 'on'                        # off disables all telepane integration
+set -g @sidebar_jump_remote_panes 'on'             # include remote non-agent panes in `/` jump popup
+set -g @sidebar_notifications_via_telepane 'on'    # route notifications via `telepane notify`
+set -g @sidebar_telepane_bin 'telepane'            # override telepane binary path
 ```
-
-When telepane is set up (a config or runtime directory exists, or `@sidebar_telepane_bin` is set explicitly) and its binary is available, desktop notifications are sent with `telepane notify`, so they appear on whichever of your machines you used most recently instead of the machine the agent runs on. If telepane is missing, cannot be reached or fails, the notification falls back to a local one, exactly as before. The existing cooldown and event filters still apply.
-
-```tmux
-# Route notifications through telepane when it is set up (default: on)
-set -g @sidebar_notifications_via_telepane off
-```
-
-If the binary is missing or the command fails, the error is shown briefly in the sidebar footer.
 
 ## Configuration
 
