@@ -74,6 +74,24 @@ tmux-agents setup opencode --install
 | `R` | Force-refresh `Usage` tab |
 | `Esc` | Return focus to panes / close popup |
 
+## Remote sessions (optional)
+
+With [`telepane`](https://github.com/danhper/telepane), the sidebar and `/` jump popup also list agents (and other panes) on your other machines, grouped by repo with a muted host label. Press `Enter` or click to open a remote pane in a local tmux window; desktop notifications route to whichever machine you used last (falling back locally if unreachable). Without telepane set up, everything stays local.
+
+Run on each machine:
+
+```bash
+tmux-agents setup telepane --install  # add mirror & pane inventory (creates .bak; omit --install to preview)
+telepane service restart
+```
+
+```tmux
+set -g @sidebar_remote 'on'                        # off disables all telepane integration
+set -g @sidebar_jump_remote_panes 'on'             # include remote non-agent panes in `/` jump popup
+set -g @sidebar_notifications_via_telepane 'on'    # route notifications via `telepane notify`
+set -g @sidebar_telepane_bin 'telepane'            # override telepane binary path
+```
+
 ## Configuration
 
 Set options in `~/.tmux.conf` before `tmux-agents init`. Run `tmux-agents init --print` to view all `@sidebar_*` options (width, position, keys, permission badges, notifications, colors, icons).

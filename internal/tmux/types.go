@@ -1,5 +1,7 @@
 package tmux
 
+import "strings"
+
 // Option names stored in tmux.
 const (
 	OptPaneRole   = "@pane_role"
@@ -24,12 +26,25 @@ const (
 	OptSidebarKey             = "@sidebar_key"
 	OptSidebarKeyAll          = "@sidebar_key_all"
 
+	// OptSidebarRemote turns on or off all telepane integration (remote sessions in the
+	// sidebar and jump popup, and telepane notification routing). On unless set to off.
+	OptSidebarRemote = "@sidebar_remote"
+	// OptSidebarTelepaneBin names the telepane binary used to open remote sessions.
+	OptSidebarTelepaneBin = "@sidebar_telepane_bin"
+	// OptTelepaneTarget is the window option telepane sets to "host:pane" on windows showing a remote pane.
+	OptTelepaneTarget = "@telepane_target"
+	// OptSidebarJumpRemotePanes turns on or off the other machines' panes that run no
+	// agent (shells and other programs) in the go-to-anything picker. On unless set to off.
+	OptSidebarJumpRemotePanes = "@sidebar_jump_remote_panes"
+
 	OptSidebarFilter     = "@sidebar_filter"
 	OptSidebarCursor     = "@sidebar_cursor"
 	OptSidebarRepoFilter = "@sidebar_repo_filter"
 
 	OptSidebarNotifications       = "@sidebar_notifications"
 	OptSidebarNotificationsEvents = "@sidebar_notifications_events"
+	// OptSidebarNotificationsViaTelepane routes notifications through telepane when it is set up (default on).
+	OptSidebarNotificationsViaTelepane = "@sidebar_notifications_via_telepane"
 
 	RoleSidebar = "sidebar"
 )
@@ -50,11 +65,28 @@ type LivePane struct {
 	Dead            bool
 	Role            string
 	SidebarPID      int
+	// TelepaneTarget is the window's @telepane_target ("host:pane") when it shows a remote pane.
+	TelepaneTarget string
+	// WindowIndex and PaneIndex are the numbers tmux shows for the window and the pane,
+	// or -1 when tmux did not report them.
+	WindowIndex int
+	PaneIndex   int
 }
 
 // IsSidebar reports whether this pane is a sidebar instance.
 func (p LivePane) IsSidebar() bool {
 	return p.Role == RoleSidebar
+}
+
+// OptionEnabled reports whether the on/off option name is on in opts. An option that is
+// unset or empty counts as on; "off", "false", "no" and "0" turn it off.
+func OptionEnabled(opts map[string]string, name string) bool {
+	switch strings.ToLower(strings.TrimSpace(opts[name])) {
+	case "off", "false", "no", "0":
+		return false
+	default:
+		return true
+	}
 }
 
 // IsShellCommand reports whether the pane's foreground command is an interactive shell.

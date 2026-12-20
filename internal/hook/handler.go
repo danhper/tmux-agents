@@ -12,23 +12,33 @@ import (
 	"github.com/danhper/tmux-agents/internal/adapter"
 	"github.com/danhper/tmux-agents/internal/cmdlabel"
 	"github.com/danhper/tmux-agents/internal/codexdaemon"
+	"github.com/danhper/tmux-agents/internal/gitinfo"
 	"github.com/danhper/tmux-agents/internal/notify"
 	"github.com/danhper/tmux-agents/internal/proc"
+	"github.com/danhper/tmux-agents/internal/remote"
 	"github.com/danhper/tmux-agents/internal/state"
 	"github.com/danhper/tmux-agents/internal/tmux"
 )
 
 // Env bundles dependencies for executing a hook invocation (easily mocked in tests).
 type Env struct {
-	Store        *state.Store
-	Tmux         *tmux.Client
-	Notifier     notify.Sender
+	Store    *state.Store
+	Tmux     *tmux.Client
+	Notifier notify.Sender
+	// NewNotifier builds a Sender from tmux global options when Notifier is nil,
+	// called lazily only when a hook actually emits a notification.
+	NewNotifier  func(opts map[string]string) notify.Sender
 	NotifyConfig *notify.Config
 	Getenv       func(string) string
 	Now          func() time.Time
 	PID          int
 	Stdin        io.Reader
 	Stdout       io.Writer
+	// ProbeRepo resolves repository identity for a directory (default: gitinfo.ProbeRepo).
+	ProbeRepo func(ctx context.Context, dir string) gitinfo.RepoIdentity
+	// RecordRepo reports whether hooks should probe and record git repo identity for remote
+	// peers (default: remote.Available(env.Getenv)).
+	RecordRepo func() bool
 	// Ancestors returns the top-down process ancestor chain for pid (excluding tmux and above).
 	// When non-nil, Run drops hooks originating from nested subprocess agents.
 	Ancestors func(pid int) []proc.Entry
@@ -100,7 +110,36 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 		return nil
 	}
 
-	notifyCfg := loadNotifyConfig(ctx, env)
+	var notifyCfg notify.Config
+	var globalOpts map[string]string
+	var optsLoaded bool
+	loadOpts := func() map[string]string {
+		if !optsLoaded {
+			optsLoaded = true
+			if env.Tmux != nil {
+				globalOpts = env.Tmux.GlobalOptions(ctx)
+			}
+		}
+		return globalOpts
+	}
+	if canNotify(ev) {
+		if env.NotifyConfig != nil {
+			notifyCfg = *env.NotifyConfig
+		} else if env.Tmux != nil {
+			notifyCfg = notify.ConfigFromOptions(loadOpts())
+		}
+	}
+	var resolvedNotifier notify.Sender
+	resolveNotifier := func() notify.Sender {
+		if env.Notifier != nil {
+			return env.Notifier
+		}
+		if resolvedNotifier == nil && env.NewNotifier != nil {
+			resolvedNotifier = env.NewNotifier(loadOpts())
+		}
+		return resolvedNotifier
+	}
+
 	claudeCfgDir := ""
 	codexHome := ""
 	if ad.Agent() == state.AgentClaude {
@@ -110,7 +149,7 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 	}
 
 	for _, paneID := range targetPanes {
-		applyEvent(ctx, env, paneID, ev, claudeCfgDir, codexHome, notifyCfg)
+		applyEvent(ctx, env, paneID, ev, claudeCfgDir, codexHome, notifyCfg, resolveNotifier)
 	}
 
 	writeAgyOK()
@@ -120,14 +159,15 @@ func Run(ctx context.Context, env Env, agentArg, eventName string) error {
 	return nil
 }
 
-func loadNotifyConfig(ctx context.Context, env Env) notify.Config {
-	if env.NotifyConfig != nil {
-		return *env.NotifyConfig
+func canNotify(ev *adapter.AgentEvent) bool {
+	switch ev.Kind {
+	case adapter.EventNotification:
+		return !ev.MetaOnly
+	case adapter.EventStop, adapter.EventStopFailure, adapter.EventPermissionDenied, adapter.EventTaskCompleted:
+		return true
+	default:
+		return false
 	}
-	if env.Tmux == nil {
-		return notify.Config{Enabled: false}
-	}
-	return notify.ConfigFromOptions(env.Tmux.GlobalOptions(ctx))
 }
 
 func resolveTargetPanes(ctx context.Context, env Env, agent state.AgentType, sessionID string) []string {
@@ -209,7 +249,7 @@ func routeCodexHookPanes(ctx context.Context, env Env, sessionID, envPane string
 	return nil, false
 }
 
-func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEvent, claudeCfgDir, codexHome string, notifyCfg notify.Config) {
+func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEvent, claudeCfgDir, codexHome string, notifyCfg notify.Config, resolveNotifier func() notify.Sender) {
 	now := env.Now().Unix()
 
 	switch ev.Kind {
@@ -345,10 +385,51 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		resolvedCwd = state.ResolveWorkspaceCwd(panePath, ev.Cwd, ev.WorkspacePaths)
 	}
 
-	var notifyTitle, notifyBody string
+	// Record the repository for other machines when telepane is set up. The probe runs
+	// before taking the pane lock, and only when the cwd changed or a turn/session starts
+	// (hooks run on every tool call).
+	var repoID *gitinfo.RepoIdentity
+	repoCwd := ""
+	shouldRecordRepo := env.RecordRepo
+	if shouldRecordRepo == nil {
+		shouldRecordRepo = func() bool { return remote.Available(env.Getenv) }
+	}
+	if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop && shouldRecordRepo() {
+		prev, _ := env.Store.ReadPane(paneID)
+		repoCwd = resolvedCwd
+		if repoCwd == "" && prev != nil {
+			repoCwd = prev.Cwd
+		}
+		starts := ev.Kind == adapter.EventSessionStart || ev.Kind == adapter.EventUserPromptSubmit
+		if repoCwd != "" && (prev == nil || prev.RepoCwd != repoCwd || starts) {
+			probe := env.ProbeRepo
+			if probe == nil {
+				probe = gitinfo.ProbeRepo
+			}
+			id := probe(ctx, repoCwd)
+			repoID = &id
+		}
+	}
+
+	var notifyTitle, notifyBody, notifyKey string
+	// shouldNotify wraps notify.ShouldNotify and remembers a stable dedup key for telepane.
+	shouldNotify := func(cfg notify.Config, p *state.PaneState, eventKey, fp string, now int64) bool {
+		if !notify.ShouldNotify(cfg, p, eventKey, fp, now) {
+			return false
+		}
+		notifyKey = eventKey + ":" + fp
+		return true
+	}
 	updated, err := env.Store.UpdatePane(paneID, func(p *state.PaneState) {
 		if ev.Kind != adapter.EventSubagentStart && ev.Kind != adapter.EventSubagentStop {
 			updateMeta(p, ev, resolvedCwd, claudeCfgDir, codexHome)
+			if repoID != nil {
+				p.RepoKey = repoID.GroupKey
+				p.RepoName = repoID.GroupName
+				p.Branch = repoID.Branch
+				p.IsWorktree = repoID.IsWorktree
+				p.RepoCwd = repoCwd
+			}
 		} else {
 			if p.Agent == state.AgentUnknown && ev.Agent != state.AgentUnknown {
 				p.Agent = ev.Agent
@@ -410,7 +491,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			p.Attention = true
 			p.WaitReason = ev.WaitReason
 			fp := ev.WaitReason
-			if notify.ShouldNotify(notifyCfg, p, "notification", fp, now) {
+			if shouldNotify(notifyCfg, p, "notification", fp, now) {
 				notifyTitle = notificationTitle(p, "Needs attention")
 				notifyBody = FormatWaitReason(ev.WaitReason)
 			}
@@ -445,7 +526,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 				p.PendingWorktreeRemove = false
 			}
 			fp := p.SessionID + ":" + p.NotificationRunID
-			if notify.ShouldNotify(notifyCfg, p, "stop", fp, now) {
+			if shouldNotify(notifyCfg, p, "stop", fp, now) {
 				notifyTitle = notificationTitle(p, "Finished")
 				if msg != "" {
 					notifyBody = truncateRunes(compactText(msg), 120)
@@ -464,7 +545,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			if p.WaitReason == "" {
 				p.WaitReason = "error"
 			}
-			if notify.ShouldNotify(notifyCfg, p, "stop_failure", p.WaitReason, now) {
+			if shouldNotify(notifyCfg, p, "stop_failure", p.WaitReason, now) {
 				notifyTitle = notificationTitle(p, "Error")
 				notifyBody = p.WaitReason
 			}
@@ -473,7 +554,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			p.Status = state.StatusWaiting
 			p.Attention = true
 			p.WaitReason = "permission_denied"
-			if notify.ShouldNotify(notifyCfg, p, "permission_denied", "permission_denied", now) {
+			if shouldNotify(notifyCfg, p, "permission_denied", "permission_denied", now) {
 				notifyTitle = notificationTitle(p, "Permission denied")
 				notifyBody = "Tool call denied"
 			}
@@ -518,7 +599,7 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		case adapter.EventTaskCompleted:
 			resumeFromWaiting(p, now)
 			fp := ev.TaskID + ":" + ev.TaskSubject
-			if notify.ShouldNotify(notifyCfg, p, "task_completed", fp, now) {
+			if shouldNotify(notifyCfg, p, "task_completed", fp, now) {
 				notifyTitle = notificationTitle(p, "Task completed")
 				if ev.TaskSubject != "" {
 					notifyBody = ev.TaskSubject
@@ -545,8 +626,14 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 		}
 	})
 
-	if err == nil && updated != nil && notifyTitle != "" && env.Notifier != nil {
-		_ = env.Notifier.Send(ctx, notifyTitle, notifyBody)
+	if err == nil && updated != nil && notifyTitle != "" {
+		if sender := resolveNotifier(); sender != nil {
+			if es, ok := sender.(notify.EventSender); ok {
+				_ = es.SendEvent(ctx, notify.Message{Title: notifyTitle, Body: notifyBody, Pane: paneID, Key: notifyKey})
+			} else {
+				_ = sender.Send(ctx, notifyTitle, notifyBody)
+			}
+		}
 	}
 }
 
