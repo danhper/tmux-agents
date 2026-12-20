@@ -257,6 +257,41 @@ func TestLoadAllListsPanesWithoutAnAgent(t *testing.T) {
 	}
 }
 
+func TestLoadSkipsRemoteViewerWithStaleMirroredState(t *testing.T) {
+	dir := t.TempDir()
+	opt := func(k, v string) map[string]any { return map[string]any{"options": map[string]string{k: v}} }
+	writeJSON(t, filepath.Join(dir, "hosts", "atlas.json"), hostDoc("atlas", true,
+		hp("%1", "claude", "/home/u/api", nil),
+		hp("%2", "fish", "/home/u/proj", nil),
+		hp("%7", "telepane", "/home/u/api", nil),                                // viewer by command only
+		hp("%8", "fish", "/home/u/api", opt("@telepane_target", "desk:%3")),     // viewer by option only
+		hp("%9", "telepane", "/home/u/api", opt("@telepane_target", "desk:%4")), // viewer by both
+		hp("%10", "/opt/bin/telepane", "/home/u/api", nil),                      // viewer by full binary path
+	))
+
+	// All viewer panes still have stale mirrored agent state left behind after teleporting.
+	mirrorPane(t, dir, "atlas", "k1", state.PaneState{PaneID: "%1", Agent: state.AgentClaude, Status: state.StatusRunning, UpdatedAt: 10})
+	mirrorPane(t, dir, "atlas", "k1", state.PaneState{PaneID: "%7", Agent: state.AgentAgy, Status: state.StatusRunning, UpdatedAt: 10})
+	mirrorPane(t, dir, "atlas", "k1", state.PaneState{PaneID: "%8", Agent: state.AgentClaude, Status: state.StatusIdle, UpdatedAt: 10})
+	mirrorPane(t, dir, "atlas", "k1", state.PaneState{PaneID: "%9", Agent: state.AgentCodex, Status: state.StatusWaiting, UpdatedAt: 10})
+	mirrorPane(t, dir, "atlas", "k1", state.PaneState{PaneID: "%10", Agent: state.AgentAgy, Status: state.StatusIdle, UpdatedAt: 10})
+
+	agents, others, _, err := LoadAll(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) != 1 || agents[0].PaneID != "%1" {
+		t.Fatalf("expected only %%1 in agents, got %+v", agents)
+	}
+	if len(others) != 1 || others[0].PaneID != "%2" {
+		t.Fatalf("expected only %%2 in others, got %+v", others)
+	}
+	loaded, _, err := Load(dir)
+	if err != nil || len(loaded) != 1 || loaded[0].PaneID != "%1" {
+		t.Fatalf("Load: expected only %%1, got %+v err=%v", loaded, err)
+	}
+}
+
 func keys(m map[string]Pane) []string {
 	var out []string
 	for k := range m {

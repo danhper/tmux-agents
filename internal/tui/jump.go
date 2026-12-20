@@ -122,6 +122,12 @@ func LoadJumpItems(ctx context.Context, tc *tmux.Client, store *state.Store, sc 
 		if lp.IsSidebar() || lp.Dead {
 			continue
 		}
+		if lp.IsTelepaneViewer() {
+			if store != nil && stored[lp.PaneID] != nil {
+				_ = store.DeletePane(lp.PaneID)
+			}
+			continue
+		}
 		if snap != nil && snap.HasClaudeRemoteControl(lp.PanePID) {
 			continue
 		}

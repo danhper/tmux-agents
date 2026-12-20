@@ -361,3 +361,138 @@ func TestOptionEnabled(t *testing.T) {
 		t.Error("an unset option must count as on")
 	}
 }
+
+func TestListPanesTelepaneTargetPaneAndWindowScope(t *testing.T) {
+	row := func(winID, paneID, pid, cmd, role, sidebarPID, target string) string {
+		return strings.Join([]string{
+			"main", winID, "w", "1", paneID, "0", pid, cmd, "/repo", "", "0", role, sidebarPID, "1", target, "0", "0",
+		}, fieldSep)
+	}
+	out := strings.Join([]string{
+		// Window @1: split window with pane-level @telepane_target on %1 only.
+		row("@1", "%1", "101", "telepane", "", "", "atlas:%12"),
+		row("@1", "%2", "102", "claude", "", "", ""),
+		row("@1", "%3", "103", "tmux-agents", RoleSidebar, "103", ""),
+		// Window @2: single non-sidebar pane + sidebar with window-level @telepane_target.
+		row("@2", "%4", "104", "sleep", "", "", "studio:%9"),
+		row("@2", "%5", "105", "tmux-agents", RoleSidebar, "105", "studio:%9"),
+		// Window @3: split window inheriting window-level @telepane_target (telepane + sibling local claude + sidebar).
+		row("@3", "%6", "106", "telepane", "", "", "atlas:%20"),
+		row("@3", "%7", "107", "claude", "", "", "atlas:%20"),
+		row("@3", "%8", "108", "tmux-agents", RoleSidebar, "108", "atlas:%20"),
+	}, "\n")
+
+	c := &Client{Runner: &fakeRunner{responses: map[string]string{"list-panes -a": out}}}
+	panes, err := c.ListPanes(context.Background())
+	if err != nil {
+		t.Fatalf("ListPanes: %v", err)
+	}
+	byID := make(map[string]LivePane, len(panes))
+	for _, p := range panes {
+		byID[p.PaneID] = p
+	}
+
+	wantTargets := map[string]string{
+		"%1": "atlas:%12",
+		"%2": "",
+		"%3": "",
+		"%4": "studio:%9",
+		"%5": "",
+		"%6": "atlas:%20",
+		"%7": "",
+		"%8": "",
+	}
+	for id, want := range wantTargets {
+		if got := byID[id].TelepaneTarget; got != want {
+			t.Errorf("pane %s TelepaneTarget = %q, want %q", id, got, want)
+		}
+	}
+	if !byID["%1"].IsTelepaneViewer() || !byID["%4"].IsTelepaneViewer() || !byID["%6"].IsTelepaneViewer() {
+		t.Fatalf("expected %%1, %%4, %%6 to be telepane viewers: %+v", byID)
+	}
+	for _, id := range []string{"%2", "%3", "%5", "%7", "%8"} {
+		if byID[id].IsTelepaneViewer() {
+			t.Errorf("pane %s should not be a telepane viewer: %+v", id, byID[id])
+		}
+	}
+}
+
+func TestListPanesTelepaneTargetRealTmux(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	ctx := context.Background()
+	r := isolatedTmuxRunner{socket: fmt.Sprintf("tmux-agents-tp-target-%d-%d", os.Getpid(), time.Now().UnixNano())}
+	c := &Client{Runner: r}
+	t.Cleanup(func() {
+		_, _ = r.Run(ctx, "kill-server")
+	})
+
+	if _, err := r.Run(ctx, "-f", "/dev/null", "new-session", "-d", "-s", "work", "sleep 30"); err != nil {
+		t.Fatalf("new-session: %v", err)
+	}
+	// Window 1 (split): pane1 gets pane-level @telepane_target; sibling pane2 and sidebar must stay empty.
+	pane1, err := r.Run(ctx, "display-message", "-p", "-t", "work", "#{pane_id}")
+	if err != nil {
+		t.Fatalf("pane1: %v", err)
+	}
+	pane2, err := r.Run(ctx, "split-window", "-d", "-h", "-t", "work", "-P", "-F", "#{pane_id}", "sleep 30")
+	if err != nil {
+		t.Fatalf("pane2: %v", err)
+	}
+	sidebar1, err := r.Run(ctx, "split-window", "-d", "-h", "-b", "-t", "work", "-P", "-F", "#{pane_id}", "sleep 30")
+	if err != nil {
+		t.Fatalf("sidebar1: %v", err)
+	}
+	if err := c.SetPaneOption(ctx, sidebar1, OptPaneRole, RoleSidebar); err != nil {
+		t.Fatalf("set sidebar1 role: %v", err)
+	}
+	if err := c.SetPaneOption(ctx, pane1, OptTelepaneTarget, "atlas:%12"); err != nil {
+		t.Fatalf("set pane1 @telepane_target: %v", err)
+	}
+
+	// Window 2 (single non-sidebar pane + sidebar): window-level @telepane_target tags only the content pane.
+	win2, err := r.Run(ctx, "new-window", "-d", "-t", "work", "-P", "-F", "#{window_id}", "sleep 30")
+	if err != nil {
+		t.Fatalf("new-window: %v", err)
+	}
+	pane3, err := r.Run(ctx, "display-message", "-p", "-t", win2, "#{pane_id}")
+	if err != nil {
+		t.Fatalf("pane3: %v", err)
+	}
+	sidebar2, err := r.Run(ctx, "split-window", "-d", "-h", "-b", "-t", win2, "-P", "-F", "#{pane_id}", "sleep 30")
+	if err != nil {
+		t.Fatalf("sidebar2: %v", err)
+	}
+	if err := c.SetPaneOption(ctx, sidebar2, OptPaneRole, RoleSidebar); err != nil {
+		t.Fatalf("set sidebar2 role: %v", err)
+	}
+	if _, err := r.Run(ctx, "set-option", "-w", "-t", win2, OptTelepaneTarget, "studio:%9"); err != nil {
+		t.Fatalf("set win2 @telepane_target: %v", err)
+	}
+
+	panes, err := c.ListPanes(ctx)
+	if err != nil {
+		t.Fatalf("ListPanes: %v", err)
+	}
+	byID := make(map[string]LivePane, len(panes))
+	for _, p := range panes {
+		byID[p.PaneID] = p
+	}
+	if got := byID[pane1].TelepaneTarget; got != "atlas:%12" {
+		t.Errorf("pane1 TelepaneTarget = %q, want %q", got, "atlas:%12")
+	}
+	if got := byID[pane2].TelepaneTarget; got != "" {
+		t.Errorf("sibling pane2 TelepaneTarget = %q, want empty", got)
+	}
+	if got := byID[sidebar1].TelepaneTarget; got != "" {
+		t.Errorf("sidebar1 TelepaneTarget = %q, want empty", got)
+	}
+	if got := byID[pane3].TelepaneTarget; got != "studio:%9" {
+		t.Errorf("single-pane win2 pane3 TelepaneTarget = %q, want %q", got, "studio:%9")
+	}
+	if got := byID[sidebar2].TelepaneTarget; got != "" {
+		t.Errorf("sidebar2 TelepaneTarget = %q, want empty", got)
+	}
+}
