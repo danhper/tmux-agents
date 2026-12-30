@@ -1,6 +1,10 @@
 package adapter
 
-import "github.com/danhper/tmux-agents/internal/state"
+import (
+	"strings"
+
+	"github.com/danhper/tmux-agents/internal/state"
+)
 
 // Claude parses Claude Code hook payloads.
 type Claude struct{}
@@ -71,6 +75,10 @@ func (Claude) Parse(eventName string, input map[string]any) *AgentEvent {
 	case EventUserPromptSubmit:
 		base.Kind = EventUserPromptSubmit
 		base.Prompt = jsonStr(input, "prompt")
+		// Claude delivers subagent hand-backs through UserPromptSubmit.
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(base.Prompt), "<agent-message"); ok {
+			base.FromSubagent = strings.HasPrefix(strings.TrimSpace(rest), "from=")
+		}
 		return &base
 	case EventNotification:
 		waitReason := jsonStr(input, "notification_type")
