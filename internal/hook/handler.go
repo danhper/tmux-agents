@@ -472,6 +472,10 @@ func applyEvent(ctx context.Context, env Env, paneID string, ev *adapter.AgentEv
 			if p.StartedAt == 0 {
 				p.StartedAt = now
 			}
+			if ev.FromSubagent {
+				// The parent resumed the same task. Keep its preview and activity.
+				return
+			}
 			p.LatestResponse = ""
 			p.NotificationRunID = fmt.Sprintf("%d", now)
 			if strings.TrimSpace(ev.Prompt) != "" {

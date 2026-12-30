@@ -83,6 +83,14 @@ func TestClaudeLifecycleSubagentProtectionAndRCFilter(t *testing.T) {
 		t.Fatalf("expected parent preserved while subagent active, got %+v", ps)
 	}
 
+	// A hand-back resumes the parent without starting a new user task.
+	now++
+	run(baseEnv, "claude", "user-prompt-submit", `{"session_id":"s1","prompt":"  <agent-message\nfrom=\"abcd1234\">[Subagent hand-back] Done</agent-message>"}`)
+	ps, _ = store.ReadPane("%5")
+	if ps == nil || ps.Status != state.StatusRunning || ps.Prompt != "fix bug" || ps.NotificationRunID != "2000" {
+		t.Fatalf("unexpected state after hand-back: %+v", ps)
+	}
+
 	// Subagent stops, then parent Stop flips pane to idle, stores LatestResponse, and notifies.
 	now += 10
 	run(baseEnv, "claude", "subagent-stop", `{"agent_type":"research","agent_id":"abcd1234"}`)
